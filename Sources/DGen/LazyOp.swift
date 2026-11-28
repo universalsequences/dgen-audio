@@ -374,8 +374,8 @@ public enum LazyOp {
 
   // bufferViewGradStore: store per-frame tensor gradient to frame-indexed memory
   case bufferViewGradStore(gradCell: CellID, windowSize: Int)
-  // bufferViewGradRead: sum overlapping window contributions → scalar gradient
-  case bufferViewGradRead(gradCell: CellID, windowSize: Int)
+  // bufferViewGradRead: sum overlapping window contributions → scalar (lanes == 1) or [lanes] gradient
+  case bufferViewGradRead(gradCell: CellID, windowSize: Int, lanes: Int = 1)
 
   // Gradient-specific operations (used by Gradients.swift)
   case neg  // Unary negation: -x
@@ -511,7 +511,7 @@ public enum LazyOp {
       .acceleratedFFT, .acceleratedIFFT,
       .phaseVocoderPitchShift,
       .overlapAdd, .overlapAddGradStore, .overlapAddGradGather,
-      .bufferViewGradStore, .bufferViewGradRead,
+      .bufferViewGradStore,
       .temporalGradStore, .temporalGradScan,
       .partitionedSpectralConvolve,
       .tensorNoise,
@@ -529,6 +529,8 @@ public enum LazyOp {
       .spectralLossFFTBatchedGradSpec, .spectralLossFFTBatchedGradIFFT,
       .spectralLossFFTBatchedGradRead2:
       return true
+    case .bufferViewGradRead(_, _, let lanes):
+      return lanes <= 1
     default:
       return false
     }

@@ -187,4 +187,27 @@ final class EffectTrainerTests: DGenTestCase {
     let learned = (saved["data"] as! [NSNumber]).map(\.floatValue)
     for (a, b) in zip(learned, truth) { XCTAssertEqual(a, b, accuracy: 0.03) }
   }
+
+  /// WeightFiles cache must still enforce shape mismatches when a patch changes
+  /// size while pointing at an existing file, and invalidate on rewrite.
+  func testWeightFileCacheChecksShapeAndInvalidation() throws {
+    let url = dir.appendingPathComponent("ir.taps.json")
+    try JSONSerialization.data(withJSONObject: ["shape": [1, 4], "data": [0.1, 0.2, 0.3, 0.4]])
+      .write(to: url)
+    LazyGraphContext.reset()
+    let ev1 = LispEvaluator(sourceDirectory: dir)
+    XCTAssertNoThrow(try ev1.evaluate(nodes: parseSource("(out (fir (in 1) 4 @name \"ir\") 1)")))
+
+    // Same file, now referenced with a different tap count -> must throw, not return cached data.
+    LazyGraphContext.reset()
+    let ev2 = LispEvaluator(sourceDirectory: dir)
+    XCTAssertThrowsError(try ev2.evaluate(nodes: parseSource("(out (fir (in 1) 6 @name \"ir\") 1)")))
+
+    // Rewriting with the same byte length/second + invalidate must return fresh weights.
+    try JSONSerialization.data(withJSONObject: ["shape": [1, 4], "data": [0.9, 0.8, 0.7, 0.6]])
+      .write(to: url)
+    WeightFiles.invalidate(url)
+    let loaded = try WeightFiles.load(url, expectedShape: [1, 4]) { [0.9, 0.8, 0.7, 0.6] }
+    XCTAssertEqual(loaded ?? [], [0.9, 0.8, 0.7, 0.6])
+  }
 }

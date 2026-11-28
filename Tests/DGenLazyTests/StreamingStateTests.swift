@@ -118,4 +118,36 @@ final class StreamingStateTests: DGenTestCase {
     }
     m.load(base)
   }
+
+  /// Streaming must also carry circular `bufferView` rings and their write
+  /// cursors, so a hybrid FIR + LSTM patch produces identical output across
+  /// carried chunks as in one uninterrupted run.
+  func testChunkedFIRPlusLSTMMatchesOneLongRun() throws {
+    let W = 16
+    let data = stream(2 * N)
+    var rng = WeightInitRNG(31)
+    let taps = (0..<W).map { _ in rng.uniform(-0.2, 0.2) }
+    func runStage(_ m: LSTMModel, _ x: SignalTensor) -> SignalTensor {
+      let fir = (x.buffer(size: W)
+        * SignalTensor.lift(DGenLazy.Tensor(taps).reshape([1, W]).expand([B, W]))).sum(axis: 1)
+      return m(fir)
+    }
+
+    LazyGraphContext.reset()
+    let m = LSTMModel(hidden: 4, layers: 1, seed: 2)
+    let whole = try runStage(m, chunk(data, start: 0, n: 2 * N)).realize(frames: 2 * N)
+
+    LazyGraphContext.reset()
+    let m2 = LSTMModel(hidden: 4, layers: 1, seed: 2)
+    let g = LazyGraphContext.current
+    g.carryRecurrentState = true
+    g.resetRecurrentState()
+    var parts: [Float] = []
+    for c in 0..<2 {
+      g.clearComputationGraph()
+      parts += try runStage(m2, chunk(data, start: c * N, n: N)).realize(frames: N)
+    }
+    let err = zip(parts, whole).map { abs($0 - $1) }.max()!
+    XCTAssertLessThan(err, 1e-4, "chunked FIR+LSTM vs whole max diff \(err)")
+  }
 }

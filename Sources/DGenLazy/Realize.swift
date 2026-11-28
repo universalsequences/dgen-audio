@@ -300,9 +300,10 @@ extension LazyGraph {
         }
     }
 
-    /// Physical (offset, contents) of every forward history cell, for
-    /// `carryRecurrentState`. Gradient carry cells are memoryRead/Write cells,
-    /// not history cells, so they are never carried.
+    /// Physical (offset, contents) of every forward recurrent-state cell, for
+    /// `carryRecurrentState`: history cells, delay lines, and circular
+    /// `bufferView` rings with their write cursors (so FIRs stream seamlessly).
+    /// Gradient carry cells and stateful clocks (phasors) are never carried.
     func snapshotRecurrentState(context: ExecutionContext) -> [(Int, [Float])] {
         guard let mem = context.runtime.memoryPointer() else { return [] }
         let runtimeId = ObjectIdentifier(context.runtime)
@@ -312,8 +313,29 @@ extension LazyGraph {
             var cells = Set<CellID>()
             for node in g.nodes.values {
                 switch node.op {
-                case .historyRead(let c), .historyWrite(let c), .historyReadWrite(let c): cells.insert(c)
+                case .historyRead(let c), .historyWrite(let c), .historyReadWrite(let c):
+                    cells.insert(c)
+                case .delayLine(let buf, let pos, let out, _, _):
+                    cells.formUnion([buf, pos, out])
                 default: break
+                }
+            }
+            // Carry circular bufferView rings and their write-head accumulators.
+            for tensor in g.tensors.values {
+                for transform in tensor.transforms {
+                    if case .slidingWindow(_, _, let posNode?) = transform {
+                        cells.insert(tensor.cellId)
+                        var stack = [posNode]
+                        var visited = Set<NodeID>()
+                        while let nid = stack.popLast() {
+                            guard visited.insert(nid).inserted, let n = g.nodes[nid] else { continue }
+                            if case .accum(let c) = n.op {
+                                cells.insert(c)
+                            } else {
+                                stack.append(contentsOf: n.inputs)
+                            }
+                        }
+                    }
                 }
             }
             // Only cells with a known physical slot and size are carried.

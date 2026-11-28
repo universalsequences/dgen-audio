@@ -142,14 +142,21 @@ extension LazyOp {
       }
       b.use(val: b.constant(0.0))
 
-    case .bufferViewGradRead(let gradCell, let windowSize):
-      // Sum overlapping window contributions to produce scalar gradient per frame
-      // Sample at position p appears in windows at frames p, p+1, ..., p+windowSize-1
-      // In window frame w, sample p is at element offset (windowSize - 1 - (w - p))
+    case .bufferViewGradRead(let gradCell, let windowSize, let lanes):
+      // Sum overlapping window contributions to produce scalar (lanes == 1) or
+      // per-lane [lanes] gradient per frame.
+      // Sample at position p appears in windows at frames p, p+1, ..., p+windowSize-1.
+      // In window frame w, sample p of lane l is at offset (l * windowSize + windowSize - 1 - (w - p)).
       _ = b.value(inputs[0])  // force dependency on store phase
 
-      let p = b.threadIndex()  // absolute sample position
+      let p = lanes > 1 ? b.currentFrameIndex() : b.threadIndex()  // absolute sample position
+      let laneInt: Expr = lanes > 1
+        ? b.value(ctx.tensorIndices[nodeId]!, scalarType: .int)
+        : b.intConstant(0)
+      let totalElems = lanes * windowSize
+      let totalElemsInt = b.intConstant(totalElems)
       let bvrWinSizeInt = b.intConstant(windowSize)
+      let laneOffsetInt = laneInt * bvrWinSizeInt
       let bvrFrameCount = b.frameCount()
       let bvrHop = g.frameAwareCellHops[gradCell] ?? 1
 
@@ -162,6 +169,8 @@ extension LazyOp {
         // avoid metal::min/select int-vs-float overload ambiguity.
         let hopFloat = b.constant(Float(bvrHop))
         let winFloat = b.constant(Float(windowSize))
+        let totalElemsFloat = b.constant(Float(totalElems))
+        let laneOffsetFloat = b.cast(laneOffsetInt, to: .float)
         let one = b.constant(1.0)
         let pFloat = b.cast(p, to: .float)
         let fcFloat = b.cast(bvrFrameCount, to: .float)
@@ -178,7 +187,7 @@ extension LazyOp {
           // Clamp so out-of-range iterations read a valid address.
           let clampedSlot = b.min(slot, maxSlot)
           let clampedOffset = b.max(b.min(offset, winFloat - one), b.constant(0.0))
-          let idx = b.cast(clampedSlot * winFloat + clampedOffset, to: .int)
+          let idx = b.cast(clampedSlot * totalElemsFloat + laneOffsetFloat + clampedOffset, to: .int)
           let contrib = b.memoryRead(gradCell, idx)
           let safeContrib = b.gswitch(inWindow, b.gswitch(inBounds, contrib, b.constant(0.0)), b.constant(0.0))
           gradSum.accumulate(safeContrib)
@@ -191,14 +200,18 @@ extension LazyOp {
           let w = pFloat + iFloat  // window frame index (float for comparisons)
           let offsetInt = bvrWinSizeInt - b.intConstant(1) - iInt  // offset in that window
           let clampedW = b.min(w, b.cast(bvrFrameCount, to: .float) - b.constant(1.0))
-          let idx = b.cast(clampedW, to: .int) * bvrWinSizeInt + offsetInt
+          let idx = b.cast(clampedW, to: .int) * totalElemsInt + laneOffsetInt + offsetInt
           let contrib = b.memoryRead(gradCell, idx)
           let inBounds = w < b.cast(bvrFrameCount, to: .float)
           let safeContrib = b.gswitch(inBounds, contrib, b.constant(0.0))
           gradSum.accumulate(safeContrib)
         }
       }
-      b.use(val: gradSum.value)
+      if lanes > 1 {
+        try b.writeOutput(node, gradSum.value)
+      } else {
+        b.use(val: gradSum.value)
+      }
 
     default: break
     }

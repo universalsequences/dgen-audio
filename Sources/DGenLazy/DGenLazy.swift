@@ -66,6 +66,11 @@ public enum DGenConfig {
         let debug: Bool
         let gemmStrategy: GEMMStrategy
         let enableBufferReuse: Bool
+        let cooperativeEnabled: Bool
+        let cooperativeLaneGroups: Bool
+        let cooperativeBarrierElision: Bool
+        let bpttKeepTaps: Bool
+        let bpttRematerializeBroadcasts: Bool
     }
 
     public static func snapshot() -> Snapshot {
@@ -73,7 +78,12 @@ public enum DGenConfig {
             backend: backend, sampleRate: sampleRate, defaultFrameCount: defaultFrameCount,
             maxFrameCount: maxFrameCount, metalKernelsPerCommandBuffer: metalKernelsPerCommandBuffer,
             kernelOutputPath: kernelOutputPath, debug: debug, gemmStrategy: gemmStrategy,
-            enableBufferReuse: enableBufferReuse)
+            enableBufferReuse: enableBufferReuse,
+            cooperativeEnabled: DGenCooperativeConfig.enabled,
+            cooperativeLaneGroups: DGenCooperativeConfig.laneGroups,
+            cooperativeBarrierElision: DGenCooperativeConfig.barrierElision,
+            bpttKeepTaps: DGenBPTTConfig.keepTaps,
+            bpttRematerializeBroadcasts: DGenBPTTConfig.rematerializeBroadcasts)
     }
 
     public static func restore(_ s: Snapshot) {
@@ -86,6 +96,11 @@ public enum DGenConfig {
         debug = s.debug
         gemmStrategy = s.gemmStrategy
         enableBufferReuse = s.enableBufferReuse
+        DGenCooperativeConfig.enabled = s.cooperativeEnabled
+        DGenCooperativeConfig.laneGroups = s.cooperativeLaneGroups
+        DGenCooperativeConfig.barrierElision = s.cooperativeBarrierElision
+        DGenBPTTConfig.keepTaps = s.bpttKeepTaps
+        DGenBPTTConfig.rematerializeBroadcasts = s.bpttRematerializeBroadcasts
     }
 }
 

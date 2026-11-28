@@ -492,7 +492,9 @@ func cooperativeBarrierPlan(regions: [EmissionRegion], block: Block, g: Graph) -
       }
       for input in node.inputs where inBlock.contains(input) {
         guard let inNode = g.nodes[input] else { return false }
-        if inNode.op.isViewOnly { return no("view input \(input) \(inNode.op) of \(node.op)") }
+        if inNode.op.isViewOnly || inNode.op.isMemorylessView {
+          return no("view input \(input) \(inNode.op) of \(node.op)")
+        }
         if let s = shape(input), s != region.shape { return no("input \(input) \(inNode.op) shape \(s) of \(node.op)") }
       }
     }

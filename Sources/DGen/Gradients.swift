@@ -915,8 +915,10 @@ extension LazyOp {
         tensor.cellId == cellId,
         case .tensor(let shape) = lastNode.shape
       {
-        // bufferView backward: convert tensor gradient → scalar gradient
-        let windowSize = shape.reduce(1, *)
+        // bufferView backward: convert tensor gradient → scalar (lanes == 1) or [lanes] gradient
+        let lanes = g.laneRingStride(firstNode) != nil ? shape[0] : 1
+        let windowSize = lanes > 1 ? shape[1] : shape.reduce(1, *)
+        let totalElems = lanes * windowSize
 
         // Hop-based buffers only produce a window per hop, so the gradient
         // tape needs one slot per hop, not per frame (see frameAwareCellHops).
@@ -925,21 +927,22 @@ extension LazyOp {
         let gradSlots = hop > 1 ? (g.maxFrameCount + hop - 1) / hop : g.maxFrameCount
 
         // Allocate frame-indexed gradient cell
-        let gradCell = g.allocFrameAware(tensorSize: windowSize, frameCount: gradSlots)
+        let gradCell = g.allocFrameAware(tensorSize: totalElems, frameCount: gradSlots)
         g.frameAwareCellHops[gradCell] = hop > 1 ? hop : nil
 
         // Phase 1: Store gradient tensor elements to frame-indexed cell
         let storeOp = g.n(
-          .bufferViewGradStore(gradCell: gradCell, windowSize: windowSize),
+          .bufferViewGradStore(gradCell: gradCell, windowSize: totalElems),
           [gradOutput])
         g.addGradientSideEffect(storeOp)
 
-        // Phase 2: Read scalar gradient per frame (cross-frame sum)
+        // Phase 2: Read per-frame gradient (cross-frame sum, per lane when lanes > 1)
         let readOp = g.n(
-          .bufferViewGradRead(gradCell: gradCell, windowSize: windowSize),
-          [storeOp])
+          .bufferViewGradRead(gradCell: gradCell, windowSize: windowSize, lanes: lanes),
+          [storeOp],
+          shape: lanes > 1 ? .tensor([lanes]) : .scalar)
 
-        // Scalar gradient goes to memoryWrite (input 0), zero for others
+        // Gradient goes to memoryWrite (input 0), zero for others
         let zero = g.n(.constant(0.0), [])
         return node.inputs.enumerated().map { (i, _) in
           i == 0 ? readOp : zero
@@ -1381,7 +1384,7 @@ extension LazyOp {
     case .sampleGradWrite(_, _, _, _, _, _, _), .sampleGradReduce(_, _, _, _, _, _, _, _),
       .peekGradWrite(_, _, _, _, _, _, _), .peekGradReduce(_, _, _, _, _, _, _),
       .overlapAddGradStore(_), .overlapAddGradGather(_, _, _, _),
-      .bufferViewGradStore(_, _), .bufferViewGradRead(_, _):
+      .bufferViewGradStore(_, _), .bufferViewGradRead(_, _, _):
       // Gradient ops don't need their own gradients
       return node.inputs.map { _ in nil }
 

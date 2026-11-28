@@ -521,6 +521,7 @@ public func bpttRecurrenceClosure(
       .spectralLossFFTBatchedGradSpec, .spectralLossFFTBatchedGradIFFT,
       .spectralLossFFTBatchedGradRead, .spectralLossFFTBatchedGradRead2,
       .sampleGradWrite, .selectRowGradWrite, .peekGradWrite,
+      .bufferViewGradStore, .bufferViewGradRead,
       .temporalGradStore, .temporalGradRead:
       return true
     default:
@@ -754,6 +755,7 @@ func consolidateIsolatedBPTTBackwardBlocks(
   // gradient tap: ~K x more storage than dz itself. A broadcast is pure index
   // math, so outside readers get their own clone reading the (small, already
   // per-frame) source instead. DGEN_BPTT_NO_REMAT=1 disables this.
+  var rematFirstUser: [NodeID: NodeID] = [:]
   if DGenBPTTConfig.rematerializeBroadcasts {
     // Readers of the carry ring (or a view of it) must stay in the loop, so a
     // broadcast over the carry itself is never cloned outside.
@@ -789,10 +791,13 @@ func consolidateIsolatedBPTTBackwardBlocks(
       }
       for bi in usersByBlock.keys.sorted() {
         let users = usersByBlock[bi]!
-        guard let pos = users.compactMap({ blocks[bi].nodes.firstIndex(of: $0) }).min() else { continue }
+        guard let pos = users.compactMap({ blocks[bi].nodes.firstIndex(of: $0) }).min(),
+          let firstUser = users.min()
+        else { continue }
         let clone = g.n(node.op, node.inputs, shape: node.shape)
         TensorOutputBindingPass.bindTensorOutputsAndReserveLazyCells(graph: g, sortedNodes: [clone])
         g.bpttRematClones[clone] = src
+        rematFirstUser[clone] = firstUser
         blocks[bi].nodes.insert(clone, at: pos)
         blockOf[clone] = bi
         for user in users {
@@ -1041,7 +1046,15 @@ func consolidateIsolatedBPTTBackwardBlocks(
     if case .gemmSmall = op { return true }
     return op.isSelfDispatchedGemm
   }
-  for nodeId in tailFragments.flatMap({ $0.nodes }).sorted() {
+  // Rematerialized broadcast clones carry fresh NodeIDs higher than their
+  // users; sort them immediately ahead of their first user so tail ordering
+  // never schedules a consumer before its clone.
+  let sortedTailNodes = tailFragments.flatMap({ $0.nodes }).sorted { a, b in
+    let ka = rematFirstUser[a].map { ($0, 0, a) } ?? (a, 1, a)
+    let kb = rematFirstUser[b].map { ($0, 0, b) } ?? (b, 1, b)
+    return ka < kb
+  }
+  for nodeId in sortedTailNodes {
     guard let fragmentIdx = tailFragmentOf[nodeId] else { continue }
     if var last = tail.last, tailFragmentOf[last.nodes.last ?? -1] == fragmentIdx,
       !isGemm(nodeId), !isGemm(last.nodes.last ?? -1)
@@ -1059,6 +1072,12 @@ func consolidateIsolatedBPTTBackwardBlocks(
           segment.shape = nil
         } else if case .gemmSmall(let M, let N, _, _, _) = op {
           segment.shape = [M, N]
+          segment.tensorIndex = ctx.useVariable(src: nil)
+        } else if rematFirstUser[nodeId] != nil,
+          case .tensor(let cloneShape)? = g.nodes[nodeId]?.shape,
+          segment.shape != nil, segment.shape != cloneShape
+        {
+          segment.shape = cloneShape
           segment.tensorIndex = ctx.useVariable(src: nil)
         }
       }

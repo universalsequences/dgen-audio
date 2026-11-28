@@ -146,6 +146,6 @@ extension SignalTensor {
   public func buffer(size: Int) -> SignalTensor {
     precondition(shape.count == 1, "per-lane buffer needs a [B] signal, got \(shape)")
     let nodeId = graph.graph.bufferView(self.nodeId, size: size, lanes: shape[0])
-    return SignalTensor(nodeId: nodeId, graph: graph, shape: [shape[0], size], requiresGrad: false)
+    return SignalTensor(nodeId: nodeId, graph: graph, shape: [shape[0], size], requiresGrad: self.requiresGrad)
   }
 }

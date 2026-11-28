@@ -473,6 +473,7 @@ extension GraphPrepPasses {
     var ready = candidates.filter { (consumerCount[$0] ?? 0) == 0 }
     while let id = ready.popLast() {
       guard let node = graph.nodes.removeValue(forKey: id) else { continue }
+      graph.nodeToTensor.removeValue(forKey: id)
       for input in node.inputs where candidateSet.contains(input) {
         consumerCount[input, default: 0] -= 1
         if consumerCount[input] == 0 { ready.append(input) }

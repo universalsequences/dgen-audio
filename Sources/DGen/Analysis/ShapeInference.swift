@@ -211,8 +211,11 @@ public func inferShape(op: LazyOp, inputs: [ValueShape], graph: Graph) throws ->
   case .overlapAddGradStore(_), .overlapAddGradGather(_, _, _, _):
     return .scalar
 
-  case .bufferViewGradStore(_, _), .bufferViewGradRead(_, _):
+  case .bufferViewGradStore(_, _):
     return .scalar
+
+  case .bufferViewGradRead(_, _, let lanes):
+    return lanes > 1 ? .tensor([lanes]) : .scalar
 
   case .temporalGradStore, .temporalGradScan:
     return .scalar

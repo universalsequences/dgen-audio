@@ -32,19 +32,14 @@ final class FusedLSTMTests: DGenTestCase {
     _ = try (d * d).sum().backward(frames: T)
     var grads: [String: [Float]] = [:]
     for (n, t) in m.namedParameters { grads[n] = t.grad?.getData() ?? [] }
-    // Forward values: rebuild and realize the per-lane outputs.
+    // Forward values: rebuild and realize all per-lane outputs (frame-major [T, B] -> lane-major [B, T]).
     LazyGraphContext.reset()
     let table2 = DGenLazy.Tensor(tm).reshape([T, B])
     let m2 = LSTMModel(hidden: hidden, layers: layers, seed: 9)
     let ph2 = floor(Signal.phasor(DGenLazy.Tensor([rampHz])).sum() * (2 * Float(T)) + 0.5)
-    let yt2 = m2(table2.sampleRow(ph2))
+    let frameMajor = try m2(table2.sampleRow(ph2)).realize(frames: T)
     var y = [Float](repeating: 0, count: B * T)
-    for b in 0..<B {
-      let lane = try yt2.shrink([(b, b + 1)]).sum().realize(frames: T)
-      LazyGraphContext.current.clearComputationGraph()
-      for t in 0..<T { y[b * T + t] = lane[t] }
-      if b + 1 < B { break }  // lane 0 only after the first realize (graph cleared)
-    }
+    for b in 0..<B { for t in 0..<T { y[b * T + t] = frameMajor[t * B + b] } }
     return (y, grads)
   }
 
@@ -57,9 +52,9 @@ final class FusedLSTMTests: DGenTestCase {
     let f = try FusedLSTM(hidden: hidden, layers: layers, batch: B, frames: T, seed: 9)
     f.resetState()
     let y = f.forward(x)
-    // Lane 0 forward check.
+    // All-lane forward check.
     var maxErr: Float = 0
-    for t in 0..<T { maxErr = max(maxErr, abs(y[t] - ref.y[t])) }
+    for i in 0..<(B * T) { maxErr = max(maxErr, abs(y[i] - ref.y[i])) }
     XCTAssertLessThan(maxErr, 1e-4, "forward mismatch \(maxErr)")
     let g = f.backward(y.map { 2 * ($0 - 0.05) })
     for (name, rg) in ref.grads.sorted(by: { $0.key < $1.key }) {

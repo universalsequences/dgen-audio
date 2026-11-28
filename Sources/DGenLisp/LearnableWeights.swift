@@ -21,7 +21,9 @@ extension LispEvaluator {
     initial: () -> [Float]?
   ) throws -> Tensor {
     let url = URL(fileURLWithPath: file, relativeTo: sourceDirectory).standardizedFileURL
-    let fileData = try WeightFiles.load(url) { try loadTensorData(file: file, expectedShape: shape) }
+    let fileData = try WeightFiles.load(url, expectedShape: shape) {
+      try loadTensorData(file: file, expectedShape: shape)
+    }
     if !learnableTensors.contains(where: { $0.name == full }) {
       learnableTensors.append(LearnableTensorInfo(
         name: full, shape: shape, file: file, initKind: "file", lrScale: lrScale))
@@ -42,18 +44,42 @@ extension LispEvaluator {
 }
 
 /// Weight files are read on every evaluation of a patch (every training step
-/// under train-effect), so parsed data is cached by path and modification time.
+/// under train-effect), so parsed data is cached by path, mtime, size, and shape.
 enum WeightFiles {
-  private static var cache: [String: (modified: Date, data: [Float])] = [:]
+  private struct Entry {
+    let modified: Date
+    let size: Int64
+    let shape: [Int]
+    let data: [Float]
+  }
+  private static let lock = NSLock()
+  private static var cache: [String: Entry] = [:]
+
+  /// Drop a cached entry after rewriting a file (protects against same-second
+  /// mtime collisions on filesystems with coarse timestamp granularity).
+  static func invalidate(_ url: URL) {
+    lock.lock()
+    defer { lock.unlock() }
+    cache.removeValue(forKey: url.standardizedFileURL.path)
+  }
 
   /// The file's data, or nil when it doesn't exist.
-  static func load(_ url: URL, _ read: () throws -> [Float]) throws -> [Float]? {
-    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+  static func load(_ url: URL, expectedShape: [Int], _ read: () throws -> [Float]) throws -> [Float]? {
+    let path = url.standardizedFileURL.path
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
       let modified = attrs[.modificationDate] as? Date
     else { return nil }
-    if let hit = cache[url.path], hit.modified == modified { return hit.data }
+    let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+    lock.lock()
+    let hit = cache[path]
+    lock.unlock()
+    if let hit, hit.modified == modified, hit.size == size, hit.shape == expectedShape {
+      return hit.data
+    }
     let data = try read()
-    cache[url.path] = (modified, data)
+    lock.lock()
+    cache[path] = Entry(modified: modified, size: size, shape: expectedShape, data: data)
+    lock.unlock()
     return data
   }
 }

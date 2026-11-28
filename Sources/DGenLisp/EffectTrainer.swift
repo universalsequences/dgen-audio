@@ -100,7 +100,9 @@ enum TrainEffectCommand {
     DGenConfig.maxFrameCount = T
     LazyGraphContext.reset()
     let graph = LazyGraphContext.current
+    let savedCarry = graph.carryRecurrentState
     graph.carryRecurrentState = o.stream > 1
+    defer { graph.carryRecurrentState = savedCarry }
 
     // Held-out split: every holdoutEvery-th one-second block.
     let block = Int(sr)
@@ -206,8 +208,9 @@ enum TrainEffectCommand {
     func save() throws {
       for info in learnables {
         guard let file = info.file else { continue }
-        try writeTensorJSON(info.shape, store.data(info.name),
-          to: URL(fileURLWithPath: file, relativeTo: patchDir).standardizedFileURL)
+        let dest = URL(fileURLWithPath: file, relativeTo: patchDir).standardizedFileURL
+        try writeTensorJSON(info.shape, store.data(info.name), to: dest)
+        WeightFiles.invalidate(dest)
       }
     }
 
@@ -256,7 +259,11 @@ enum TrainEffectCommand {
         print(String(format: "step %d train %.4f held-out %.4f best %.4f  %.1fs", step + 1, l, v, best, Date().timeIntervalSince(t0)))
       }
     }
-    print("saved best weights (held-out ESR \(String(format: "%.4f", best))) to \(learnables.compactMap(\.file).joined(separator: ", "))")
+    if best.isFinite {
+      print("saved best weights (held-out ESR \(String(format: "%.4f", best))) to \(learnables.compactMap(\.file).joined(separator: ", "))")
+    } else {
+      print("warning: held-out ESR never became finite; weights were not saved")
+    }
     return (initial, best)
   }
 }

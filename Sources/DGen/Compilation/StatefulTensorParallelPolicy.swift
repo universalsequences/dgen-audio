@@ -187,6 +187,7 @@ enum StatefulTensorParallelPolicy {
         if graph.tensorGradCarryCells.contains(c) { hasRecurrence = true }
       case .peekGradWrite, .peekGradReduce, .sampleGradWrite, .sampleGradReduce,
         .selectRowGradWrite, .selectRowGradReduce,
+        .bufferViewGradStore, .bufferViewGradRead,
         .temporalGradStore, .temporalGradScan, .temporalGradRead:
         return off
       default:
@@ -284,8 +285,14 @@ enum StatefulTensorParallelPolicy {
         if let r = ranges.first, let r { if r.0 != 0 || r.1 != L { return reject("shape/axis") } }
       case .pad(let p):
         if let first = p.first, first != (0, 0) { return reject("shape/axis") }
-      case .expandView, .expand:
-        for i in laneInputs where shapeOf(i)?.first != L { return reject("shape/axis") }
+      case .expand:
+        // `.expand` broadcasts element 0 of a tensor input to all output lanes.
+        if !laneInputs.isEmpty { return reject("shape/axis") }
+      case .expandView:
+        for i in laneInputs {
+          guard let iS = shapeOf(i), iS.count == s.count, iS.first == L
+          else { return reject("shape/axis") }
+        }
       case .expandAxis(_, let axis):
         if norm(axis, s.count) == 0 { return reject("shape/axis") }
       case .sumAxis(let a), .maxAxis(let a), .meanAxis(let a):
@@ -395,7 +402,8 @@ enum StatefulTensorParallelPolicy {
       case .output:
         return false
 
-      case .temporalGradStore, .temporalGradScan, .temporalGradRead:
+      case .bufferViewGradStore, .bufferViewGradRead,
+        .temporalGradStore, .temporalGradScan, .temporalGradRead:
         return false
 
       default:
