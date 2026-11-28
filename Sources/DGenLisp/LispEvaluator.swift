@@ -954,6 +954,15 @@ class LispEvaluator {
       return try evalInput(regularArgs, attributes: attributePairs)
     case "lstm":
       return try evalLSTM(regularArgs, attributes: attributePairs)
+    case "detach":
+      // Stop-gradient: identity forward, no gradient (implicit-solve / IFT steps).
+      guard regularArgs.count == 1 else { throw LispError.invalidArgument("detach takes one argument") }
+      switch try evaluateAST(regularArgs[0]) {
+      case .signal(let x): return .signal(x.detach())
+      case .signalTensor(let x): return .signalTensor(x.detach())
+      case .tensor(let x): return .tensor(x.detach())
+      case let other: return other
+      }
     case "ext":
       return try evalExt(regularArgs)
     case "out":

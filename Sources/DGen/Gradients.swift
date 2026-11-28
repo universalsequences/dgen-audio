@@ -332,7 +332,7 @@ extension LazyOp {
   /// when a backward rule changes.
   func hasZeroDerivative(input i: Int) -> Bool {
     switch self {
-    case .gt, .gte, .lt, .lte, .eq, .and, .or, .xor, .sign, .floor, .ceil, .round:
+    case .gt, .gte, .lt, .lte, .eq, .and, .or, .xor, .sign, .floor, .ceil, .round, .detach:
       return true
     case .gswitch, .selector:
       return i == 0
@@ -492,6 +492,10 @@ extension LazyOp {
     case .neg:
       // d(-x)/dx = -grad
       return [g.n(.neg, [gradOutput])]
+
+    case .detach:
+      // Stop-gradient (e.g. implicit-function-theorem tricks around a solve).
+      return [nil]
 
     case .abs:
       // d(|x|)/dx = sign(x) * grad

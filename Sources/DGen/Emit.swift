@@ -140,6 +140,12 @@ extension LazyOp {
           operator: "neg", expected: 1, actual: inputs.count)
       }
       try emitUnaryOp(b: b, g: g, node: node, inputs: inputs) { b.neg($0) }
+    case .detach:
+      guard inputs.count == 1 else {
+        throw DGenError.insufficientInputs(
+          operator: "detach", expected: 1, actual: inputs.count)
+      }
+      try emitUnaryOp(b: b, g: g, node: node, inputs: inputs) { $0 }
     case .cos:
       guard inputs.count == 1 else {
         throw DGenError.insufficientInputs(

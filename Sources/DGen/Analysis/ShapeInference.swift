@@ -272,7 +272,7 @@ public func inferShape(op: LazyOp, inputs: [ValueShape], graph: Graph) throws ->
   case .chunkPartialsReduceToCell:
     return .scalar
 
-  case .neg:
+  case .neg, .detach:
     return inputs.first ?? .scalar
 
   case .expand(let targetShape):

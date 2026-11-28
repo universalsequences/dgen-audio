@@ -379,6 +379,7 @@ public enum LazyOp {
 
   // Gradient-specific operations (used by Gradients.swift)
   case neg  // Unary negation: -x
+  case detach  // Stop-gradient: identity forward, no gradient flows to the input
   case expand(Shape)  // Broadcast scalar to tensor shape (sum backward)
   case expandAxis(Shape, Int)  // Broadcast along a specific axis (sumAxis backward)
   case gradDeterministicPhasor  // Gradient for deterministic phasor
