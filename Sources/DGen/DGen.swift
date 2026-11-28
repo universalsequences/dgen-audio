@@ -108,6 +108,9 @@ open class Graph {
     /// Mapping from history cell IDs to gradient carry cell IDs.
     /// Used for temporal gradient flow through historyRead/historyWrite.
     public var gradCarryCells: [CellID: CellID] = [:]
+    /// Broadcast nodes cloned for readers outside a BPTT reverse loop
+    /// (clone -> source); the clone inherits the source's temporality.
+    public var bpttRematClones: [NodeID: NodeID] = [:]
     public var tensorGradCells: [NodeID: CellID] = [:]
 
     /// Gradient carry cells that mirror a tensor-registered history cell (width W).

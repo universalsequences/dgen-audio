@@ -57,6 +57,30 @@ final class StreamingStateTests: XCTestCase {
     XCTAssertLessThan(err, 1e-4, "chunked vs whole max diff \(err)")
   }
 
+  /// Training runs (backward) must leave the same forward state behind as a
+  /// plain forward run: chunk losses from carried backward() calls equal the
+  /// per-chunk losses of one long forward pass.
+  func testBackwardRunsCarryTheForwardState() throws {
+    let data = stream(2 * N)
+    LazyGraphContext.reset()
+    let whole = LSTMModel(hidden: 4, layers: 1, seed: 2)
+    let y = try whole(chunk(data, start: 0, n: 2 * N)).realize(frames: 2 * N)
+    var expected: [Float] = [0, 0]
+    for f in 0..<(2 * N) { for b in 0..<B { let d = y[f * B + b] - 0.05; expected[f / N] += d * d } }
+
+    LazyGraphContext.reset()
+    let m = LSTMModel(hidden: 4, layers: 1, seed: 2)
+    let g = LazyGraphContext.current
+    g.carryRecurrentState = true
+    g.resetRecurrentState()
+    for c in 0..<2 {
+      g.clearComputationGraph()
+      let d = m(chunk(data, start: c * N, n: N)) - 0.05
+      let loss = try (d * d).sum().backward(frames: N).reduce(0, +)
+      XCTAssertEqual(loss, expected[c], accuracy: 1e-3 * max(1, expected[c]), "chunk \(c)")
+    }
+  }
+
   func testTruncatedBPTTGradientMatchesFiniteDifference() throws {
     let data = stream(2 * N)
     LazyGraphContext.reset()

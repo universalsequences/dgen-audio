@@ -222,7 +222,7 @@ public struct CompilationPipeline {
     // hop-rate tensor math out of sequential scalar blocks (see
     // peelHopTensorRuns) instead of discovering the classification only
     // after blocks are frozen.
-    let nodeTemporality = try timings.measure("inferTemporality") {
+    var nodeTemporality = try timings.measure("inferTemporality") {
       try TemporalityPass.inferTemporality(graph: graph, sortedNodes: prep.sortedNodes)
     }
     let sortedNodes =
@@ -253,6 +253,18 @@ public struct CompilationPipeline {
       graph: graph, sortedNodes: loopNodes, scalarNodeSet: finalScalarSet, context: context,
       hopBasedNodes: peelHopNodes, splitAxisReduces: options.splitAxisReduces && backend == .metal,
       timings: &timings)
+    // Broadcasts rematerialized outside a BPTT reverse loop (block formation)
+    // are new nodes: give each its source's temporality, or tensor memory
+    // planning would treat a per-frame clone as static (one shared cell).
+    if !graph.bpttRematClones.isEmpty {
+      var frame = nodeTemporality.frameBasedNodes
+      var hop = nodeTemporality.hopBasedNodes
+      for (clone, src) in graph.bpttRematClones {
+        if frame.contains(src) { frame.insert(clone) }
+        if let rate = hop[src] { hop[clone] = rate }
+      }
+      nodeTemporality = TemporalityResult(frameBasedNodes: frame, hopBasedNodes: hop)
+    }
     finalBlocks = try gatePlan.split(blocks: finalBlocks, graph: graph)
     if backend == .c {
       finalBlocks = isolateDelayLines(finalBlocks, graph: graph)
@@ -359,7 +371,15 @@ public struct CompilationPipeline {
     }
     if ProcessInfo.processInfo.environment["DGEN_DEBUG_CELLS"] != nil {
       let top = graph.cellAllocationSizes.sorted { $0.value > $1.value }.prefix(12)
-      print("[cells] total slots \(cellAllocations.totalMemorySlots), \(graph.cellAllocationSizes.count) cells, sum \(graph.cellAllocationSizes.values.reduce(0, +)); top: \(top.map { "\($0.key):\($0.value)" })")
+      print("[cells] total slots \(cellAllocations.totalMemorySlots), \(graph.cellAllocationSizes.count) cells, sum \(graph.cellAllocationSizes.values.reduce(0, +))")
+      var owner: [CellID: String] = [:]
+      for (nid, tid) in graph.nodeToTensor {
+        if let t = graph.tensors[tid], let n = graph.nodes[nid] { owner[t.cellId] = "\(n.op)".prefix(40) + " \(t.shape)" }
+      }
+      for (c, sz) in top {
+        let fa = graph.frameAwareCells[c].map { " frameAware(\($0.tensorSize)x\($0.frameCount))" } ?? ""
+        print("[cells]   \(c): \(sz)\(fa) \(owner[c] ?? "?") phys->\(cellAllocations.cellMappings[c] ?? -1)")
+      }
     }
     // Collect precomputed tensor data (e.g. FFT twiddle factors, Hann window) for injection
     cellAllocations.tensorInitData = collectTensorInitData(

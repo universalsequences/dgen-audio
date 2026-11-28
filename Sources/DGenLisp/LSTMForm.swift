@@ -22,21 +22,28 @@ extension LispEvaluator {
     let x = try evaluateAST(args[1])
     let name = attrValue(attributes, "@name").map(unquote) ?? "lstm"
     let prefix = attrValue(attributes, "@file").map(unquote) ?? name
-    let layerCount = Int(attrValue(attributes, "@layers") ?? "1") ?? 1
+    guard let layerCount = Int(attrValue(attributes, "@layers") ?? "1"), layerCount >= 1 else {
+      throw LispError.invalidArgument("lstm @layers must be an integer >= 1")
+    }
     let seed = UInt64(attrValue(attributes, "@seed") ?? "1") ?? 1
-    let initial = LSTMModel.initialParams(hidden: hidden, layers: layerCount, inputSize: 1, seed: seed)
+    var initialCache: [String: [Float]]? = nil
+    func initial(_ part: String) -> [Float]? {
+      if initialCache == nil {
+        initialCache = LSTMModel.initialParams(hidden: hidden, layers: layerCount, inputSize: 1, seed: seed)
+      }
+      return initialCache?[part]
+    }
 
     func weight(_ part: String, _ shape: [Int]) throws -> Tensor {
       let full = "\(name).\(part)"
       let file = "\(prefix).\(part).json"
       let url = URL(fileURLWithPath: file, relativeTo: sourceDirectory).standardizedFileURL
-      let fileData = FileManager.default.fileExists(atPath: url.path)
-        ? try loadTensorData(file: file, expectedShape: shape) : nil
+      let fileData = try LSTMWeightFiles.load(url) { try loadTensorData(file: file, expectedShape: shape) }
       if !learnableTensors.contains(where: { $0.name == full }) {
         learnableTensors.append(LearnableTensorInfo(name: full, shape: shape, file: file, initKind: "file"))
       }
       if let dataset {
-        let leaf = try dataset.learnable(full, shape, fileData ?? initial[part], "file")
+        let leaf = try dataset.learnable(full, shape, fileData ?? initial(part), "file")
         guard leaf.shape == shape else {
           throw LispError.invalidArgument("lstm \(full): trainer supplied \(leaf.shape), expected \(shape)")
         }
@@ -75,3 +82,21 @@ extension LispEvaluator {
     }
   }
 }
+
+/// Weight files are read on every evaluation of a patch (every training step
+/// under train-effect), so parsed data is cached by path and modification time.
+enum LSTMWeightFiles {
+  private static var cache: [String: (modified: Date, data: [Float])] = [:]
+
+  /// The file's data, or nil when it doesn't exist.
+  static func load(_ url: URL, _ read: () throws -> [Float]) throws -> [Float]? {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+      let modified = attrs[.modificationDate] as? Date
+    else { return nil }
+    if let hit = cache[url.path], hit.modified == modified { return hit.data }
+    let data = try read()
+    cache[url.path] = (modified, data)
+    return data
+  }
+}
+

@@ -43,19 +43,27 @@ enum TrainEffectCommand {
       guard i < arguments.count else { fail("missing value for \(arguments[i - 1])") }
       return arguments[i]
     }
+    func int(_ min: Int = 1) -> Int {
+      let flag = arguments[i], v = next()
+      guard let n = Int(v), n >= min else { fail("\(flag) needs an integer >= \(min), got \(v)") }
+      return n
+    }
     while i < arguments.count {
       switch arguments[i] {
       case "--patch": o.patch = next()
       case "--input": o.input = next()
       case "--target": o.target = next()
-      case "--frames": o.frames = Int(next()) ?? o.frames
-      case "--warm": o.warm = Int(next()) ?? o.warm
-      case "--batch": o.batch = Int(next()) ?? o.batch
-      case "--steps": o.steps = Int(next()) ?? o.steps
-      case "--lr": o.lr = Float(next()) ?? o.lr
-      case "--stream": o.stream = max(1, Int(next()) ?? 1)
-      case "--eval-every": o.evalEvery = max(1, Int(next()) ?? o.evalEvery)
-      case "--holdout-every": o.holdoutEvery = max(2, Int(next()) ?? o.holdoutEvery)
+      case "--frames": o.frames = int(64)
+      case "--warm": o.warm = int(0)
+      case "--batch": o.batch = int(1)
+      case "--steps": o.steps = int(1)
+      case "--lr":
+        let v = next()
+        guard let lr = Float(v), lr > 0 else { fail("--lr needs a positive number, got \(v)") }
+        o.lr = lr
+      case "--stream": o.stream = int(1)
+      case "--eval-every": o.evalEvery = int(1)
+      case "--holdout-every": o.holdoutEvery = int(2)
       case "-h", "--help": print(usage); exit(0)
       default: fail("unknown option \(arguments[i])\n\(usage)")
       }
@@ -96,7 +104,8 @@ enum TrainEffectCommand {
 
     // Held-out split: every holdoutEvery-th one-second block.
     let block = Int(sr)
-    func held(_ s: Int) -> Bool { (s / block) % o.holdoutEvery == 2 }
+    let heldIndex = min(2, o.holdoutEvery - 1)
+    func held(_ s: Int) -> Bool { (s / block) % o.holdoutEvery == heldIndex }
     func starts(heldOut: Bool) -> [Int] {
       var out: [Int] = []
       var s = 0
@@ -117,6 +126,19 @@ enum TrainEffectCommand {
     print("train-effect: \(n) samples @ \(Int(sr)) Hz, \(trainStarts.count) train / \(valStarts.count) held-out snippets, batch \(B) x \(T)")
 
     let store = LeafStore()
+    var initRNG = SplitMix64(seed: 1)
+    /// Same @init semantics as dataset training: zeros, small (N(0, 0.01)), else glorot.
+    func initialValues(_ shape: [Int], _ kind: String) -> [Float] {
+      let n = shape.reduce(1, *)
+      switch kind {
+      case "zeros": return [Float](repeating: 0, count: n)
+      case "small": return (0..<n).map { _ in initRNG.gaussian() * 0.01 }
+      default:
+        let fanIn = shape.count > 1 ? shape.dropLast().reduce(1, *) : 1
+        let a = (6 / Float(fanIn + (shape.last ?? 1))).squareRoot()
+        return (0..<n).map { _ in (initRNG.uniform() * 2 - 1) * a }
+      }
+    }
     var learnables: [LearnableTensorInfo] = []
 
     func playhead() -> Signal {
@@ -143,10 +165,8 @@ enum TrainEffectCommand {
       let ph = playhead()
       let ctx = DatasetContext(
         rows: st.count, frames: T, sampleRate: sr, rowMode: .decode,
-        learnable: { name, shape, fileData, _ in
-          store.leaf(name, shape) {
-            fileData ?? (0..<shape.reduce(1, *)).map { _ in Float.random(in: -0.1...0.1) }
-          }
+        learnable: { name, shape, fileData, initKind in
+          store.leaf(name, shape) { fileData ?? initialValues(shape, initKind) }
         },
         latentRows: { name, _ in throw TrainProtocolError("latent-table \(name) is not supported by train-effect") })
       ctx.audioInputs = [0: table(x, st).sampleRow(ph)]
@@ -183,9 +203,8 @@ enum TrainEffectCommand {
     func save() throws {
       for info in learnables {
         guard let file = info.file else { continue }
-        let url = URL(fileURLWithPath: file, relativeTo: patchDir).standardizedFileURL
-        let json: [String: Any] = ["shape": info.shape, "data": store.data(info.name)]
-        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        try writeTensorJSON(info.shape, store.data(info.name),
+          to: URL(fileURLWithPath: file, relativeTo: patchDir).standardizedFileURL)
       }
     }
 
@@ -193,11 +212,14 @@ enum TrainEffectCommand {
     var optimizer: Adam? = nil
     var best = Float.infinity
     var streamPos: [Int] = []
+    var inStream = 0  // position within the current stream (0 starts a new one)
     let t0 = Date()
     let initial = try validate()
+    for info in learnables where info.file == nil {
+      FileHandle.standardError.write(Data("train-effect: warning: learnable \(info.name) has no @file; its trained values will not be saved\n".utf8))
+    }
     print(String(format: "initial held-out ESR %.4f", initial))
     for step in 0..<o.steps {
-      let inStream = step % o.stream
       if inStream == 0 {
         let limit = max(0, n - o.stream * T)
         streamPos = (0..<B).map { _ in min(trainStarts.randomElement(using: &rng)!, limit) }
@@ -210,8 +232,10 @@ enum TrainEffectCommand {
       optimizer!.step()
       optimizer!.zeroGrad()
       streamPos = streamPos.map { $0 + T }
+      inStream = (inStream + 1) % o.stream
       if step % o.evalEvery == o.evalEvery - 1 || step == o.steps - 1 {
         let v = try validate()
+        inStream = 0  // validation reset the carried state: start fresh streams
         if v < best {
           best = v
           try save()

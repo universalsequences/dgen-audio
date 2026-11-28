@@ -113,7 +113,7 @@ public func promoteFrameIndependentSumBlocks(_ blocks: inout [Block], graph: Gra
     switch op {
     case .sum,
       .constant,
-      .add, .sub, .div, .mul, .neg,
+      .add, .sub, .div, .mul, .neg, .detach,
       .abs, .sign, .sin, .cos, .tan, .atan, .tanh, .exp, .log, .log10, .sqrt,
       .atan2, .gt, .gte, .lte, .lt, .eq, .gswitch, .mix, .pow,
       .floor, .ceil, .round, .mod, .min, .max, .and, .or, .xor:
@@ -148,7 +148,7 @@ public func promoteParallelBufferViewWriteBlocks(_ blocks: inout [Block], graph:
   func isPureScalarMath(_ op: LazyOp) -> Bool {
     switch op {
     case .constant,
-      .add, .sub, .div, .mul, .neg,
+      .add, .sub, .div, .mul, .neg, .detach,
       .abs, .sign, .sin, .cos, .tan, .atan, .tanh, .exp, .log, .log10, .sqrt,
       .atan2, .gt, .gte, .lte, .lt, .eq, .gswitch, .mix, .pow,
       .floor, .ceil, .round, .mod, .min, .max, .and, .or, .xor:
@@ -581,7 +581,27 @@ public func bpttRecurrenceClosure(
     if case .sumAxis = g.nodes[id]?.op { return false }
     return isBoundary(id)
   }
-  var stack = seeds + Array(descendants)
+  // Only nodes that read the carry ring directly must run inside the reverse
+  // loop (outside it they would see just the final frame's carry). Other
+  // descendants are taps that only feed boundaries (e.g. per-frame weight
+  // gradients feeding a tensorAccumulate): they read the closure's per-frame
+  // outputs from frame-aware cells in later blocks. Kept in the loop, a matmul
+  // weight-gradient tap stored its [B, K, N] broadcast and product for every
+  // frame (the broadcast is rematerialized for outside readers below).
+  // `DGEN_BPTT_KEEP_TAPS=1` restores the old, wider closure.
+  // A pure view of the carry is still the carry ring: its readers need the
+  // loop too, so follow views when collecting direct readers.
+  var directReaders: [NodeID] = []
+  var readerStack = carryReads
+  var seenReaders = Set<NodeID>()
+  while let id = readerStack.popLast() {
+    for consumer in consumers[id] ?? [] where !isBoundary(consumer) && seenReaders.insert(consumer).inserted {
+      directReaders.append(consumer)
+      if let op = g.nodes[consumer]?.op, op.isViewOnly || op.isMemorylessView { readerStack.append(consumer) }
+    }
+  }
+  let roots = DGenBPTTConfig.keepTaps ? Array(descendants) : directReaders
+  var stack = seeds + roots
   var closure = Set<NodeID>()
   while let id = stack.popLast() {
     guard closure.insert(id).inserted else { continue }
@@ -622,8 +642,9 @@ public func consolidateTensorBPTTBackwardBlocks(g: Graph, blocks: [Block], ctx: 
 /// block qualifies for the detached reverse-loop wrap and the recurrence is
 /// silently severed.
 func consolidateIsolatedBPTTBackwardBlocks(
-  g: Graph, blocks: [Block], ctx: IRContext, carryCells: Set<CellID>
+  g: Graph, blocks inputBlocks: [Block], ctx: IRContext, carryCells: Set<CellID>
 ) -> [Block] {
+  var blocks = inputBlocks
   let debug = ProcessInfo.processInfo.environment["DGEN_DEBUG_BPTT_SPLIT"] != nil
   guard let lastForwardId = g.lastForwardNodeId, !carryCells.isEmpty else {
     return blocks
@@ -719,6 +740,68 @@ func consolidateIsolatedBPTTBackwardBlocks(
     }
     closure.subtract(evicted)
     guard !closure.isEmpty else { return blocks }
+  }
+
+  // Rematerialize broadcasts for taps. A broadcast (expandAxis/expand/expandView)
+  // inside the recurrence that is ALSO read outside it would be stored for every
+  // frame so the outside reader can see it. For an RNN this is the matmul
+  // adjoint's expandAxis(dz) [B, K, N], shared by dh (recurrence) and the weight
+  // gradient tap: ~K x more storage than dz itself. A broadcast is pure index
+  // math, so outside readers get their own clone reading the (small, already
+  // per-frame) source instead. DGEN_BPTT_NO_REMAT=1 disables this.
+  if DGenBPTTConfig.rematerializeBroadcasts {
+    // Readers of the carry ring (or a view of it) must stay in the loop, so a
+    // broadcast over the carry itself is never cloned outside.
+    func readsCarry(_ id: NodeID) -> Bool {
+      var cur = id
+      while let n = g.nodes[cur] {
+        if case .memoryRead(let c) = n.op, carryCells.contains(c) { return true }
+        guard n.op.isViewOnly || n.op.isMemorylessView, let next = n.inputs.first else { return false }
+        cur = next
+      }
+      return false
+    }
+    var outsideUsers: [NodeID: [NodeID]] = [:]
+    for id in g.nodes.keys.sorted() where id > lastForwardId && !closure.contains(id) {
+      guard let node = g.nodes[id] else { continue }
+      for input in node.inputs where closure.contains(input) {
+        outsideUsers[input, default: []].append(id)
+      }
+    }
+    var blockOf: [NodeID: Int] = [:]
+    for (bi, block) in blocks.enumerated() { for id in block.nodes { blockOf[id] = bi } }
+    for src in outsideUsers.keys.sorted() {
+      guard let node = g.nodes[src] else { continue }
+      switch node.op {
+      case .expandAxis, .expand, .expandView: break
+      default: continue
+      }
+      if node.inputs.contains(where: readsCarry) { continue }
+      // One clone per block, inserted before the first of its users there.
+      var usersByBlock: [Int: [NodeID]] = [:]
+      for user in outsideUsers[src] ?? [] {
+        if let bi = blockOf[user] { usersByBlock[bi, default: []].append(user) }
+      }
+      for bi in usersByBlock.keys.sorted() {
+        let users = usersByBlock[bi]!
+        guard let pos = users.compactMap({ blocks[bi].nodes.firstIndex(of: $0) }).min() else { continue }
+        let clone = g.n(node.op, node.inputs, shape: node.shape)
+        TensorOutputBindingPass.bindTensorOutputsAndReserveLazyCells(graph: g, sortedNodes: [clone])
+        g.bpttRematClones[clone] = src
+        blocks[bi].nodes.insert(clone, at: pos)
+        blockOf[clone] = bi
+        for user in users {
+          guard let old = g.nodes[user] else { continue }
+          var rewired = Node(id: user, op: old.op, inputs: old.inputs.map { $0 == src ? clone : $0 })
+          rewired.temporalDependencies = old.temporalDependencies.map { $0 == src ? clone : $0 }
+          rewired.shape = old.shape
+          g.nodes[user] = rewired
+        }
+      }
+      if debug {
+        print("BPTT-CONSOLIDATE rematerialized \(node.op) \(src) for \(usersByBlock.count) outside block(s)")
+      }
+    }
   }
 
   // Forward nodes whose values the closure consumes: the consolidated block

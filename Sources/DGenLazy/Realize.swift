@@ -305,19 +305,26 @@ extension LazyGraph {
     /// not history cells, so they are never carried.
     func snapshotRecurrentState(context: ExecutionContext) -> [(Int, [Float])] {
         guard let mem = context.runtime.memoryPointer() else { return [] }
-        let g = context.compilationResult.graph
-        let mappings = context.compilationResult.cellAllocations.cellMappings
-        var cells = Set<CellID>()
-        for node in g.nodes.values {
-            switch node.op {
-            case .historyRead(let c), .historyWrite(let c), .historyReadWrite(let c): cells.insert(c)
-            default: break
+        let runtimeId = ObjectIdentifier(context.runtime)
+        if recurrentStateLayout?.runtime != runtimeId {
+            let g = context.compilationResult.graph
+            let mappings = context.compilationResult.cellAllocations.cellMappings
+            var cells = Set<CellID>()
+            for node in g.nodes.values {
+                switch node.op {
+                case .historyRead(let c), .historyWrite(let c), .historyReadWrite(let c): cells.insert(c)
+                default: break
+                }
             }
+            // Only cells with a known physical slot and size are carried.
+            let layout = cells.sorted().compactMap { c -> (offset: Int, size: Int)? in
+                guard let offset = mappings[c], let size = g.cellAllocationSizes[c] else { return nil }
+                return (offset, size)
+            }
+            recurrentStateLayout = (runtimeId, layout)
         }
-        return cells.sorted().map { c in
-            let offset = mappings[c] ?? c
-            let size = g.cellAllocationSizes[c] ?? 1
-            return (offset, Array(UnsafeBufferPointer(start: mem + offset, count: size)))
+        return (recurrentStateLayout?.cells ?? []).map { cell in
+            (cell.offset, Array(UnsafeBufferPointer(start: mem + cell.offset, count: cell.size)))
         }
     }
 

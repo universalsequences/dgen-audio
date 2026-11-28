@@ -4,6 +4,16 @@ import Foundation
 /// the environment once (DGEN_NO_COOPERATIVE, DGEN_NO_LANE_GROUPS,
 /// DGEN_NO_BARRIER_ELISION, DGEN_DEBUG_LANES, DGEN_DEBUG_BARRIERS); tests and
 /// hosts may set them directly.
+/// Switches for BPTT reverse-loop block formation (defaults from the
+/// environment once: DGEN_BPTT_KEEP_TAPS, DGEN_BPTT_NO_REMAT).
+public enum DGenBPTTConfig {
+  private static let env = ProcessInfo.processInfo.environment
+  /// Keep every descendant of a carry read inside the reverse loop.
+  public static var keepTaps = env["DGEN_BPTT_KEEP_TAPS"] != nil
+  /// Rematerialize broadcasts read outside the reverse loop instead of storing them per frame.
+  public static var rematerializeBroadcasts = env["DGEN_BPTT_NO_REMAT"] == nil
+}
+
 public enum DGenCooperativeConfig {
   private static let env = ProcessInfo.processInfo.environment
   public static var enabled = env["DGEN_NO_COOPERATIVE"] == nil

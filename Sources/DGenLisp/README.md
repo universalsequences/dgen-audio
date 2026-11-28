@@ -199,6 +199,68 @@ must be at least `--multistart-lanes` when enabled. CMA-ES takes precedence if
 Implementation caveats and protocol details are tracked in
 [`docs/TRAIN_SUBCOMMAND_NOTES.md`](../../docs/TRAIN_SUBCOMMAND_NOTES.md).
 
+## Effect Capture (`train-effect`)
+
+Fit an effect patch to recordings of a real processor, NAM-style: play a test
+signal through the device (or plugin), record the output, and train the
+patch's learnable tensors so `patch(input)` matches the recording sample by
+sample.
+
+```bash
+dgenlisp train-effect --patch fx.lisp --input dry.wav --target wet.wav \
+  [--frames 4096] [--warm 1024] [--batch 16] [--steps 2000] [--lr 0.003] \
+  [--stream K] [--eval-every 100] [--holdout-every 5]
+```
+
+- The patch reads the audio with `(in 1)` and ends with `(out y 1)`. During
+  training `(in 1)` is a per-lane signal: `--batch` random snippets of
+  `--frames` samples run side by side.
+- Loss is ESR (squared error divided by target energy), scored after the first
+  `--warm` samples of each snippet so state can settle.
+- Every `--holdout-every`-th one-second block is held out; held-out ESR is
+  printed every `--eval-every` steps and the best weights are kept.
+- `--stream K` trains K consecutive snippets per lane with recurrent state
+  carried between them (truncated BPTT), for effects whose memory is longer
+  than one snippet.
+- The best weights are written to each learnable tensor's `@file`, where
+  `dgenlisp compile` loads them as constant data: the trained patch compiles
+  into a realtime effect with no further steps.
+
+### `(lstm H x)`
+
+```lisp
+(out (lstm 24 (in 1) @name "core") 1)             ; 24 hidden units, 1 layer
+(lstm 32 x @name "amp" @layers 2 @seed 7 @file "weights/amp")
+```
+
+A NAM-style LSTM (stacked LSTM layers plus a linear head) over a mono signal.
+Its weights are the learnable tensors `<name>.l<k>.wx|wh|b` and
+`<name>.head.w|b`, stored as JSON tensor files `<prefix>.<part>.json` beside
+the patch (the prefix is `@name` unless `@file` overrides it). Under
+`train-effect` they start from those files when present, else from the
+standard LSTM initialization; compiling requires the files.
+
+A typical capture puts known linear structure around a small LSTM, e.g. a
+measured impulse response followed by a learned correction:
+
+```lisp
+(def ir (tensor @shape [1 4096] @file "ir.json"))      ; taps, time-reversed
+(def lin (sum (* (buffer x 4096) ir)))                  ; 4096-tap FIR
+(out (+ lin (lstm 24 lin @name "core")) 1)
+```
+
+`(buffer x N)` exposes the last N samples with the newest last, so FIR taps
+are stored reversed.
+
+### `(detach x)` and implicit solves
+
+`(detach x)` passes `x` through but stops gradients. With it a per-sample
+implicit equation f(y) = 0 (a diode or tube stage in a circuit model) can be
+solved by Newton steps under `detach` followed by one corrected step
+`y - f(y) / (detach f'(y))`, which keeps the solution and carries the exact
+implicit-function gradient into every parameter (`implicitSolve` in DGenLazy
+packages this).
+
 ## Language Reference
 
 ### Comments

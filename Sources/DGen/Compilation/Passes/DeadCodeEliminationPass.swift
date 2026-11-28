@@ -24,7 +24,7 @@ enum DeadCodeEliminationPass {
     switch op {
     case .add, .sub, .div, .mul, .abs, .sign, .sin, .cos, .tan, .atan, .tanh, .exp, .log,
       .log10, .sqrt, .atan2, .gt, .gte, .lte, .lt, .eq, .gswitch, .mix, .pow, .floor, .ceil,
-      .round, .mod, .min, .max, .and, .or, .xor, .neg, .mse,
+      .round, .mod, .min, .max, .and, .or, .xor, .neg, .detach, .mse,
       .selector, .modulatedParam, .constant, .hostSampleRate,
       .historyRead, .deterministicPhasor:
       return true

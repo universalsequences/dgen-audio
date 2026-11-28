@@ -166,6 +166,13 @@ public final class FusedLSTM {
     return y
   }
 
+  /// dL/d(input) [B, T] from the last `backward` (layer 0's input gradient),
+  /// for chaining the LSTM behind other trainable stages.
+  public func inputGradient() -> [Float] {
+    let lb = layerBufs[0]
+    return Array(UnsafeBufferPointer(start: floats(lb.dx, batch * frames), count: batch * frames))
+  }
+
   /// BPTT for the last `forward`, given dL/dy [B, T]. Returns dL/dparam.
   public func backward(_ dy: [Float]) -> [String: [Float]] {
     precondition(dy.count == batch * frames)

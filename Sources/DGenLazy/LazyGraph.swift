@@ -108,6 +108,8 @@ public class LazyGraph {
   /// phasors, and data/param buffers, which are re-injected as usual.
   public var carryRecurrentState = false
   internal var pendingRecurrentStateReset = false
+  /// History-cell (offset, size) layout of the runtime last snapshotted.
+  internal var recurrentStateLayout: (runtime: ObjectIdentifier, cells: [(offset: Int, size: Int)])?
 
   /// Start the carried streams from zero state on the next run.
   public func resetRecurrentState() { pendingRecurrentStateReset = true }
