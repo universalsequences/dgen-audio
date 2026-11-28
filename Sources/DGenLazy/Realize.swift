@@ -300,6 +300,27 @@ extension LazyGraph {
         }
     }
 
+    /// Physical (offset, contents) of every forward history cell, for
+    /// `carryRecurrentState`. Gradient carry cells are memoryRead/Write cells,
+    /// not history cells, so they are never carried.
+    func snapshotRecurrentState(context: ExecutionContext) -> [(Int, [Float])] {
+        guard let mem = context.runtime.memoryPointer() else { return [] }
+        let g = context.compilationResult.graph
+        let mappings = context.compilationResult.cellAllocations.cellMappings
+        var cells = Set<CellID>()
+        for node in g.nodes.values {
+            switch node.op {
+            case .historyRead(let c), .historyWrite(let c), .historyReadWrite(let c): cells.insert(c)
+            default: break
+            }
+        }
+        return cells.sorted().map { c in
+            let offset = mappings[c] ?? c
+            let size = g.cellAllocationSizes[c] ?? 1
+            return (offset, Array(UnsafeBufferPointer(start: mem + offset, count: size)))
+        }
+    }
+
     /// Inject tensor data into memory buffer
     func injectTensorData(context: ExecutionContext) {
         if let memPtr = context.runtime.memoryPointer() {
@@ -331,9 +352,17 @@ extension LazyGraph {
     /// Run the compiled graph
     func run(context: ExecutionContext, preserveState: Bool) throws {
         if !preserveState {
+            let carried = carryRecurrentState && !pendingRecurrentStateReset
+                ? snapshotRecurrentState(context: context) : []
+            pendingRecurrentStateReset = false
             context.runtime.zeroAllBuffers()
             injectTensorData(context: context)
             injectSignalParams(context: context)
+            if let mem = context.runtime.memoryPointer() {
+                for (offset, values) in carried {
+                    values.withUnsafeBufferPointer { (mem + offset).update(from: $0.baseAddress!, count: $0.count) }
+                }
+            }
         }
         let executionStart = CFAbsoluteTimeGetCurrent()
         context.runtime.runNoCopy(frameCount: context.frameCount)

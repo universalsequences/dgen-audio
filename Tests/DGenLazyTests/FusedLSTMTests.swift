@@ -48,8 +48,8 @@ final class FusedLSTMTests: XCTestCase {
     return (y, grads)
   }
 
-  private func check(hidden: Int, layers: Int) throws {
-    let B = 3, T = 128
+  private func check(hidden: Int, layers: Int, batch B: Int = 3) throws {
+    let T = 128
     var rng = WeightInitRNG(42)
     let x = (0..<(B * T)).map { _ in rng.uniform(-0.9, 0.9) }
     let ref = try reference(hidden: hidden, layers: layers, x: x, B: B, T: T)
@@ -73,5 +73,8 @@ final class FusedLSTMTests: XCTestCase {
 
   func testSingleLayerMatchesGraphLSTM() throws { try check(hidden: 5, layers: 1) }
   func testTwoLayerMatchesGraphLSTM() throws { try check(hidden: 4, layers: 2) }
+  /// 8-aligned hidden and batch: the weight-gradient matmuls become real GEMMs
+  /// (cross-frame accumulate fusion) instead of per-frame materialized products.
+  func testAlignedSizesMatchGraphLSTM() throws { try check(hidden: 8, layers: 1, batch: 8) }
 }
 #endif

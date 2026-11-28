@@ -100,6 +100,18 @@ public class LazyGraph {
   public internal(set) var lastExecutionTiming = LazyExecutionTiming()
   internal var timingEnabled = false
 
+  /// Streaming (truncated-BPTT) execution: when true, forward recurrent state
+  /// (every history cell: RNN hidden/cell state, filter memory) survives from
+  /// one run to the next, so consecutive chunks of a stream continue where the
+  /// last left off. Everything else is still reset per run: gradient carries
+  /// (gradients truncate at the chunk boundary), stateful clocks such as
+  /// phasors, and data/param buffers, which are re-injected as usual.
+  public var carryRecurrentState = false
+  internal var pendingRecurrentStateReset = false
+
+  /// Start the carried streams from zero state on the next run.
+  public func resetRecurrentState() { pendingRecurrentStateReset = true }
+
   /// Full compilation cache keyed by graph fingerprint (node count, tensor count, frame count).
   /// Skips both DGen compilation and runtime creation when topology is unchanged across epochs.
   internal var fullCompilationCache: (fingerprint: String, result: CompilationResult, runtime: LazyRuntime)?
