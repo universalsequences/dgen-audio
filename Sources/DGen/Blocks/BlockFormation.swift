@@ -506,6 +506,11 @@ public func bpttRecurrenceClosure(
     switch node.op {
     case .sum, .sumAxis, .memoryAccumulate, .tensorAccumulate:
       return true
+    // The GEMM pass's replacement for a weight-gradient tensorAccumulate
+    // (chunked partials over all frames, then a reduce) reads every frame's
+    // value: it can only run after the reverse loop, like the accumulate.
+    case .chunkPartialsReduceToCell, .gemmChunkPartials, .gemmStagedChunkPartials:
+      return true
     // Isolated-pass ops (spectral loss forward/backward, grad tapes) run in
     // their own kernels with dedicated scratch and dispatch shapes. They
     // materialize the upstream per-frame gradient before the recurrence; the
@@ -1029,9 +1034,18 @@ func consolidateIsolatedBPTTBackwardBlocks(
     for nodeId in fragment.nodes { tailFragmentOf[nodeId] = i }
   }
   var tail: [Block] = []
+  // A GEMM always gets a segment to itself, as initial block formation gave
+  // it (self-dispatched variants own their grid; gemmSmall its element loop).
+  func isGemm(_ id: NodeID) -> Bool {
+    guard let op = g.nodes[id]?.op else { return false }
+    if case .gemmSmall = op { return true }
+    return op.isSelfDispatchedGemm
+  }
   for nodeId in tailFragments.flatMap({ $0.nodes }).sorted() {
     guard let fragmentIdx = tailFragmentOf[nodeId] else { continue }
-    if var last = tail.last, tailFragmentOf[last.nodes.last ?? -1] == fragmentIdx {
+    if var last = tail.last, tailFragmentOf[last.nodes.last ?? -1] == fragmentIdx,
+      !isGemm(nodeId), !isGemm(last.nodes.last ?? -1)
+    {
       last.nodes.append(nodeId)
       tail[tail.count - 1] = last
     } else {
@@ -1040,6 +1054,14 @@ func consolidateIsolatedBPTTBackwardBlocks(
       segment.shape = tailFragments[fragmentIdx].shape
       segment.temporality = tailFragments[fragmentIdx].temporality
       segment.tensorIndex = tailFragments[fragmentIdx].tensorIndex
+      if let op = g.nodes[nodeId]?.op {
+        if op.isSelfDispatchedGemm {
+          segment.shape = nil
+        } else if case .gemmSmall(let M, let N, _, _, _) = op {
+          segment.shape = [M, N]
+          segment.tensorIndex = ctx.useVariable(src: nil)
+        }
+      }
       tail.append(segment)
     }
   }

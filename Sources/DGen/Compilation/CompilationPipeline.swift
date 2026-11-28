@@ -488,7 +488,7 @@ public struct CompilationPipeline {
       feedbackClusters = timings.measure("findFeedbackLoops (sample-gate)") { findFeedbackLoops(graph) }
     }
 
-    let scalarNodeSet = timings.measure("findSequentialNodes") {
+    var scalarNodeSet = timings.measure("findSequentialNodes") {
       options.forceScalar
         ? Set(graph.nodes.keys)
         : findSequentialNodes(graph, feedbackClusters: feedbackClusters, backend: backend)
@@ -496,7 +496,18 @@ public struct CompilationPipeline {
 
     if backend == .metal && options.gemmStrategy != .none {
       timings.measure("gemmPass") {
-        GraphPrepPasses.gemmPass(graph: graph, strategy: options.gemmStrategy)
+        GraphPrepPasses.gemmPass(
+          graph: graph, strategy: options.gemmStrategy,
+          excluding: Set(feedbackClusters.joined()))
+      }
+      // GEMM rewrites reuse node ids (a sumAxis becomes a gemm, a
+      // tensorAccumulate becomes chunk partials). The sequential set was
+      // computed before them; a GEMM left in it is fused into a scalar block
+      // that cannot emit it.
+      scalarNodeSet = scalarNodeSet.filter { id in
+        guard let op = graph.nodes[id]?.op else { return false }
+        if case .chunkPartialsReduceToCell = op { return false }
+        return !op.isSelfDispatchedGemm
       }
     }
 
