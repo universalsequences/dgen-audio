@@ -29,6 +29,10 @@ if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "train" {
         realTrainer: RealTrainer.run
     )
 }
+// Black-box effect capture from paired audio (EffectTrainer.swift); never returns.
+if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "train-effect" {
+    TrainEffectCommand.run(arguments: Array(CommandLine.arguments.dropFirst(2)))
+}
 // Dataset training of row-batched patches (TrainDataset.swift); never returns.
 if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "train-dataset" {
     TrainDatasetCommand.run(arguments: Array(CommandLine.arguments.dropFirst(2)))

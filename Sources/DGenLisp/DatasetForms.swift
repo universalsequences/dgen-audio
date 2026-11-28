@@ -154,6 +154,8 @@ final class DatasetContext {
   var rowData: ((String, [Int]) throws -> Tensor)? = nil
   /// `latent-out` values in evaluation order.
   var latentOut: [Tensor] = []
+  /// Effect training: per-lane audio for `(in N)` (0-indexed channel -> [B]).
+  var audioInputs: [Int: SignalTensor] = [:]
 
   init(
     rows: Int, frames: Int, sampleRate: Float, rowMode: RowMode,

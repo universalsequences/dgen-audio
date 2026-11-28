@@ -14,6 +14,11 @@ public final class LSTMModel {
     public let wx: Tensor  // [in, 4H]
     public let wh: Tensor  // [H, 4H]
     public let b: Tensor  // [1, 4H]
+    public init(wx: Tensor, wh: Tensor, b: Tensor) {
+      self.wx = wx
+      self.wh = wh
+      self.b = b
+    }
   }
   public let hidden: Int
   public let layers: [Layer]
@@ -48,6 +53,15 @@ public final class LSTMModel {
     p["head.w"] = u(hidden)
     p["head.b"] = [0]
     return p
+  }
+
+  /// A model over weights supplied by the caller (e.g. a patch's learnable
+  /// tensors, or constant tensors loaded from trained weight files).
+  public init(hidden: Int, layers: [Layer], headW: Tensor, headB: Tensor) {
+    self.hidden = hidden
+    self.layers = layers
+    self.headW = headW
+    self.headB = headB
   }
 
   public init(hidden: Int, layers numLayers: Int = 1, inputSize: Int = 1, seed: UInt64 = 1) {

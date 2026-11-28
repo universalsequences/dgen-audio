@@ -952,6 +952,8 @@ class LispEvaluator {
       return try evalParam(regularArgs, attributes: attributePairs)
     case "in":
       return try evalInput(regularArgs, attributes: attributePairs)
+    case "lstm":
+      return try evalLSTM(regularArgs, attributes: attributePairs)
     case "ext":
       return try evalExt(regularArgs)
     case "out":
@@ -2145,6 +2147,7 @@ class LispEvaluator {
     let modulatorSlot = Int(attrValue(attributes, "@modulator") ?? "")
     inputs.append(InputInfo(channel: channel, name: name, modulatorSlot: modulatorSlot))
 
+    if let lanes = dataset?.audioInputs[channel] { return .signalTensor(lanes) }
     return .signal(Signal.input(channel))
   }
 
