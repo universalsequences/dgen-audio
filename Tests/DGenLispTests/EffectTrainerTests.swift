@@ -124,4 +124,67 @@ final class EffectTrainerTests: XCTestCase {
       XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("core.\(part).json").path), part)
     }
   }
+
+  /// (fir x N) on per-lane input matches a CPU FIR (per-lane ring buffer),
+  /// and the scalar compile path evaluates from the taps file.
+  func testFIRFormMatchesCPUConvolution() throws {
+    let taps: [Float] = [0.05, -0.2, 0.4, 0.9]  // window order: newest last
+    try JSONSerialization.data(withJSONObject: ["shape": [1, 4], "data": taps])
+      .write(to: dir.appendingPathComponent("ir.taps.json"))
+    let frames = 64, lanes = 3
+    var rng = LCG(state: 5)
+    let input = (0..<(frames * lanes)).map { _ in rng.uniform(-1, 1) }  // frame-major
+    LazyGraphContext.reset()
+    let ctx = DatasetContext(
+      rows: lanes, frames: frames, sampleRate: DGenConfig.sampleRate, rowMode: .decode,
+      learnable: { _, shape, fileData, _ in Tensor(fileData!).reshape(shape) },
+      latentRows: { _, _ in throw TrainProtocolError("unused") })
+    let ph = floor(Signal.phasor(Tensor([DGenConfig.sampleRate / (2 * Float(frames))])).sum() * (2 * Float(frames)) + 0.5)
+    ctx.audioInputs = [0: Tensor(input).reshape([frames, lanes]).sampleRow(ph)]
+    let ev = LispEvaluator(sourceDirectory: dir)
+    ev.dataset = ctx
+    try ev.evaluate(nodes: parseSource("(out (fir (in 1) 4 @name \"ir\") 1)"))
+    let y = try XCTUnwrap(ev.tensorOutputs.first?.signal).realize(frames: frames)
+    var worst: Float = 0
+    for f in 0..<frames {
+      for l in 0..<lanes {
+        var expected: Float = 0
+        for k in 0..<4 where f - k >= 0 { expected += taps[3 - k] * input[(f - k) * lanes + l] }
+        worst = max(worst, abs(y[f * lanes + l] - expected))
+      }
+    }
+    XCTAssertLessThan(worst, 1e-5)
+
+    LazyGraphContext.reset()
+    let compile = LispEvaluator(sourceDirectory: dir)
+    XCTAssertNoThrow(try compile.evaluate(nodes: parseSource("(out (fir (in 1) 4 @name \"ir\") 1)")))
+  }
+
+  /// train-effect recovers a known FIR from noise.
+  func testTrainEffectRecoversFIR() throws {
+    let sr = 8000, n = sr * 30
+    let truth: [Float] = [0.1, -0.3, 0.2, 0.0, 0.5, -0.1, 0.25, 0.8]  // window order
+    var rng = LCG(state: 21)
+    let x = (0..<n).map { _ in rng.uniform(-0.3, 0.3) }  // keep y inside the wav range (no clipping)
+    var y = [Float](repeating: 0, count: n)
+    for i in 0..<n { for k in 0..<8 where i - k >= 0 { y[i] += truth[7 - k] * x[i - k] } }
+    try MiniWav.write(url: dir.appendingPathComponent("in.wav"), samples: x, sampleRate: sr)
+    try MiniWav.write(url: dir.appendingPathComponent("out.wav"), samples: y, sampleRate: sr)
+    try "(out (fir (in 1) 8 @name \"ir\") 1)".write(to: dir.appendingPathComponent("fx.lisp"), atomically: true, encoding: .utf8)
+    var o = TrainEffectCommand.Options()
+    o.patch = dir.appendingPathComponent("fx.lisp").path
+    o.input = dir.appendingPathComponent("in.wav").path
+    o.target = dir.appendingPathComponent("out.wav").path
+    o.frames = 512
+    o.warm = 16
+    o.batch = 8
+    o.steps = 300
+    o.lr = 0.02
+    o.evalEvery = 100
+    let log = try TrainEffectCommand.train(o)
+    XCTAssertLessThan(log.best, 1e-3, "held-out ESR \(log.initial) -> \(log.best)")
+    let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("ir.taps.json"))) as! [String: Any]
+    let learned = (saved["data"] as! [NSNumber]).map(\.floatValue)
+    for (a, b) in zip(learned, truth) { XCTAssertEqual(a, b, accuracy: 0.03) }
+  }
 }

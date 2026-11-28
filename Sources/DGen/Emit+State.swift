@@ -46,6 +46,17 @@ extension LazyOp {
         let value = b.tload(valueCellId, idx)
         _ = b.memoryWrite(cellId, b.cast(idx, to: .int), value)
         ctx.values[nodeId] = .empty
+      } else if let stride = g.laneRingStride(node) {
+        // Per-lane ring write (bufferView lanes:): element e of the [lanes]
+        // value goes to e * stride + offset.
+        guard let index = ctx.tensorIndices[nodeId] else {
+          throw DGenError.tensorError(op: "memoryWrite", reason: "per-lane ring write has no element index")
+        }
+        let e = b.value(index, scalarType: .int)
+        let offset = b.cast(b.value(inputs[0]), to: .int)
+        let slot = e * b.intConstant(stride) + offset
+        _ = b.memoryWrite(cellId, slot, try b.readInput(node, inputs, at: 1))
+        ctx.values[nodeId] = .empty
       } else {
         b.use(val: b.memoryWrite(cellId, b.value(inputs[0]), b.value(inputs[1])))
       }

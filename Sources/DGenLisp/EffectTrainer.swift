@@ -151,7 +151,7 @@ enum TrainEffectCommand {
     }
     /// ESR loss for lanes starting at `st`. `masked` skips warm-up frames and,
     /// for training, held-out samples (streams may run through them).
-    func loss(_ st: [Int], carried: Bool, training: Bool) throws -> Signal {
+    func loss(_ st: [Int], carried: Bool, training: Bool) throws -> (loss: Signal, energy: Float) {
       var w = [Float](repeating: 0, count: T * st.count)
       var energy: Float = 0
       for (b, s) in st.enumerated() {
@@ -179,7 +179,7 @@ enum TrainEffectCommand {
       else { throw TrainProtocolError("the patch must output one per-lane signal: (out y 1) where y follows (in 1)") }
       let mask = Tensor(w.map { $0 * scale }).reshape([T, st.count]).sampleRow(ph)
       let d = (y - table(t, st).sampleRow(ph)) * mask
-      return (d * d).sum()
+      return ((d * d).sum(), energy)
     }
 
     func validate() throws -> Float {
@@ -187,17 +187,20 @@ enum TrainEffectCommand {
       let wasCarrying = graph.carryRecurrentState
       graph.carryRecurrentState = false
       defer { graph.carryRecurrentState = wasCarrying }
-      var total: Float = 0, batches = 0
+      // Pooled ESR: total squared error / total target energy over all
+      // held-out snippets (a mean of per-batch ratios would let quiet
+      // batches dominate).
+      var error: Float = 0, energy: Float = 0
       var k = 0
       while k + B <= valStarts.count {
         graph.clearComputationGraph()
-        total += try loss(Array(valStarts[k..<(k + B)]), carried: false, training: false)
-          .realize(frames: T).reduce(0, +)
-        batches += 1
+        let (batchLoss, batchEnergy) = try loss(Array(valStarts[k..<(k + B)]), carried: false, training: false)
+        error += try batchLoss.realize(frames: T).reduce(0, +) * batchEnergy
+        energy += batchEnergy
         k += B
       }
       graph.resetRecurrentState()
-      return total / Float(max(batches, 1))
+      return error / max(energy, 1e-12)
     }
 
     func save() throws {
@@ -209,7 +212,8 @@ enum TrainEffectCommand {
     }
 
     var rng = SystemRandomNumberGenerator()
-    var optimizer: Adam? = nil
+    // One Adam per `@lr` scale (e.g. a slow FIR beside a fast LSTM).
+    var optimizers: [(scale: Float, adam: Adam)] = []
     var best = Float.infinity
     var streamPos: [Int] = []
     var inStream = 0  // position within the current stream (0 starts a new one)
@@ -226,11 +230,20 @@ enum TrainEffectCommand {
         graph.resetRecurrentState()
       }
       graph.clearComputationGraph()
-      let l = try loss(streamPos, carried: inStream > 0, training: true).backward(frames: T).reduce(0, +)
-      if optimizer == nil { optimizer = Adam(params: store.order.compactMap { store.leaves[$0] }, lr: o.lr) }
-      optimizer!.lr = o.lr * Float(pow(0.1, Double(step) / Double(max(o.steps, 1))))
-      optimizer!.step()
-      optimizer!.zeroGrad()
+      let l = try loss(streamPos, carried: inStream > 0, training: true).loss.backward(frames: T).reduce(0, +)
+      if optimizers.isEmpty {
+        let scales = Dictionary(learnables.map { ($0.name, $0.lrScale) }, uniquingKeysWith: { a, _ in a })
+        let groups = Dictionary(grouping: store.order) { scales[$0] ?? 1 }
+        optimizers = groups.keys.sorted().map { scale in
+          (scale, Adam(params: groups[scale]!.compactMap { store.leaves[$0] }, lr: o.lr * scale))
+        }
+      }
+      let decay = Float(pow(0.1, Double(step) / Double(max(o.steps, 1))))
+      for (scale, adam) in optimizers {
+        adam.lr = o.lr * scale * decay
+        adam.step()
+        adam.zeroGrad()
+      }
       streamPos = streamPos.map { $0 + T }
       inStream = (inStream + 1) % o.stream
       if step % o.evalEvery == o.evalEvery - 1 || step == o.steps - 1 {

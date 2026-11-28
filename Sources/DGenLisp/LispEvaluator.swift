@@ -954,6 +954,8 @@ class LispEvaluator {
       return try evalInput(regularArgs, attributes: attributePairs)
     case "lstm":
       return try evalLSTM(regularArgs, attributes: attributePairs)
+    case "fir":
+      return try evalFIR(regularArgs, attributes: attributePairs)
     case "detach":
       // Stop-gradient: identity forward, no gradient (implicit-solve / IFT steps).
       guard regularArgs.count == 1 else { throw LispError.invalidArgument("detach takes one argument") }
@@ -3671,9 +3673,15 @@ class LispEvaluator {
     guard args.count >= 2 else {
       throw LispError.invalidArgument("buffer requires 2 arguments (signal, size)")
     }
-    let sig = try requireSignal(evaluateAST(args[0]))
+    let source = try evaluateAST(args[0])
     let size = Int(try requireFloat(evaluateAST(args[1])))
     let hop: Int? = args.count >= 3 ? Int(try requireFloat(evaluateAST(args[2]))) : nil
+    // Per-lane signals (train-effect lanes): one window per lane, [B, size].
+    if case .signalTensor(let lanes) = source, lanes.shape.count == 1 {
+      guard hop == nil else { throw LispError.invalidArgument("per-lane buffer does not support a hop") }
+      return .signalTensor(lanes.buffer(size: size))
+    }
+    let sig = try requireSignal(source)
     return .signalTensor(sig.buffer(size: size, hop: hop))
   }
 

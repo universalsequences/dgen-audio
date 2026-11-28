@@ -1314,6 +1314,10 @@ public class MetalRenderer: Renderer, UOpEmitter {
     for uop in scheduleItem.ops {
       // Check the uop's value for global references
       checkLazyForGlobal(uop.value)
+      // ...and every operand: a cross-kernel global can be read only inside
+      // index math (e.g. a sliding window anchored at a ring write position),
+      // with no loadGlobal of its own in this kernel.
+      for operand in uop.op.operands { checkLazyForGlobal(operand) }
 
       switch uop.op {
       case .defineGlobal(let varId):

@@ -722,11 +722,15 @@ extension Graph {
   ///   - input: Scalar signal to buffer
   ///   - size: Number of samples visible in the window
   ///   - hopSize: If specified, downstream blocks only execute every hopSize frames
-  /// - Returns: TensorRef node for a [1, size] sliding window over the history
-  public func bufferView(_ input: NodeID, size: Int, hopSize: Int? = nil) -> NodeID {
+  ///   - lanes: With lanes > 1, `input` is a [lanes] signal and the result a
+  ///     [lanes, size] view, one window per lane. Storage is a lane-major ring
+  ///     [lanes, bufferSize]; each frame's tensor-shaped write puts element b at
+  ///     b * bufferSize + writePos (see `Graph.laneRingStride`).
+  /// - Returns: TensorRef node for a [lanes, size] sliding window over the history
+  public func bufferView(_ input: NodeID, size: Int, hopSize: Int? = nil, lanes: Int = 1) -> NodeID {
     // Circular buffer: extra (size - 1) slots for cross-block lookback
     let bufferSize = maxFrameCount + size - 1
-    let historyBase = alloc(vectorWidth: bufferSize)
+    let historyBase = alloc(vectorWidth: lanes * bufferSize)
     persistentCells.insert(historyBase)
     let writePosCellId = alloc()
 
@@ -738,12 +742,14 @@ extension Graph {
     let writePos = n(.floor, n(.accum(writePosCellId), one, zero, zero, maxSize))
 
     // Write input sample at current position (parallel: each frame → unique slot)
-    let writeOp = n(.memoryWrite(historyBase), writePos, input)
+    let writeOp = lanes > 1
+      ? n(.memoryWrite(historyBase), [writePos, input], shape: .tensor([lanes]))
+      : n(.memoryWrite(historyBase), writePos, input)
 
-    // Tensor view: [1, size] window into [1, bufferSize] base
+    // Tensor view: [lanes, size] window into [lanes, bufferSize] base
     // slidingWindow uses writePos as position anchor (circular buffer mode)
-    let tensorShape: Shape = [1, size]
-    let baseShape: Shape = [1, bufferSize]
+    let tensorShape: Shape = [lanes, size]
+    let baseShape: Shape = [lanes, bufferSize]
     let tensorId = nextTensorId
     nextTensorId += 1
     let transform = ViewTransform.slidingWindow(
@@ -777,6 +783,27 @@ extension Graph {
     nodeToTensor[result] = tensorId
     nodePositionDep[result] = writePos
     return result
+  }
+
+  /// The lane stride of a per-lane ring write (`bufferView(lanes:)`): a
+  /// [lanes] memoryWrite at its own sliding window's write position into a
+  /// [lanes, stride] ring. nil for every other memoryWrite.
+  public func laneRingStride(_ node: Node) -> Int? {
+    guard case .memoryWrite(let cellId) = node.op, node.inputs.count == 2,
+      case .tensor(let shape)? = node.shape, shape.count == 1
+    else { return nil }
+    return laneRingStride(cellId: cellId, lanes: shape[0], position: node.inputs[0])
+  }
+
+  func laneRingStride(cellId: CellID, lanes: Int, position: NodeID) -> Int? {
+    guard let ring = cellToTensor[cellId].flatMap({ tensors[$0] }),
+      ring.baseShape.count == 2, ring.baseShape[0] == lanes,
+      ring.transforms.contains(where: {
+        if case .slidingWindow(_, _, let p) = $0 { return p == position }
+        return false
+      })
+    else { return nil }
+    return ring.baseShape[1]
   }
 
   /// Overlap-add: scatter-add a tensor window into a ring buffer, emit one sample per frame.

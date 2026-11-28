@@ -352,36 +352,27 @@ extension Lazy {
 }
 
 extension Op {
+    /// Every `Lazy` among the op's associated values, in any case, including
+    /// nested tuples and arrays. Reflective, so a new case never silently
+    /// drops an operand (renderer dependency analysis relies on this to bind
+    /// cross-kernel globals read only inside index math).
     public var operands: [Lazy] {
-        switch self {
-        case .add(let a, let b):
-            return [a, b]
-        case .mul(let a, let b):
-            return [a, b]
-        case .sub(let a, let b):
-            return [a, b]
-        case .div(let a, let b):
-            return [a, b]
-        case .abs(let a):
-            return [a]
-        case .sign(let a):
-            return [a]
-        case .gt(let a, let b):
-            return [a, b]
-        case .lt(let a, let b):
-            return [a, b]
-        case .store(_, let b):
-            return [b]
-        case .load(_):
-            return []
-        case .blockGateTest(let a, _), .frameGateTest(let a):
-            return [a]
-        case .beginIf(let a):
-            return [a]
-        case .mutate(let a, let b):
-            return [a, b]
-        default:
-            return []
+        var found: [Lazy] = []
+        func walk(_ value: Any) {
+            if let lazy = value as? Lazy {
+                found.append(lazy)
+                return
+            }
+            let mirror = Mirror(reflecting: value)
+            switch mirror.displayStyle {
+            case .tuple?, .collection?, .enum?, .optional?:
+                for child in mirror.children { walk(child.value) }
+            default:
+                return
+            }
         }
+        for child in Mirror(reflecting: self).children { walk(child.value) }
+        return found
     }
+
 }

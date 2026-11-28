@@ -137,3 +137,15 @@ struct WeightInitRNG {
     lo + (hi - lo) * Float(next() >> 40) / Float(1 << 24)
   }
 }
+
+extension SignalTensor {
+  /// Per-lane sliding window: for a [B] signal, a [B, size] tensor whose row b
+  /// holds lane b's last `size` samples (oldest first, current last), i.e.
+  /// `Signal.buffer(size:)` per lane. An FIR is `(window * taps).sum(axis: 1)`
+  /// with time-reversed taps.
+  public func buffer(size: Int) -> SignalTensor {
+    precondition(shape.count == 1, "per-lane buffer needs a [B] signal, got \(shape)")
+    let nodeId = graph.graph.bufferView(self.nodeId, size: size, lanes: shape[0])
+    return SignalTensor(nodeId: nodeId, graph: graph, shape: [shape[0], size], requiresGrad: false)
+  }
+}

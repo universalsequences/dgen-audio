@@ -86,6 +86,9 @@ struct LearnableTensorInfo: Equatable {
   let shape: [Int]
   let file: String?
   let initKind: String
+  /// Learning-rate multiplier (`@lr` on lstm/fir); trainers that support
+  /// parameter groups step each scale with its own optimizer.
+  var lrScale: Float = 1
 }
 
 struct RowDataInfo: Equatable {

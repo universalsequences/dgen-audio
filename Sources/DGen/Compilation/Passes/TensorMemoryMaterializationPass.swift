@@ -254,7 +254,11 @@ extension TensorMemoryMaterializationPass {
     hopBasedNodes: [NodeID: (Int, NodeID)]
   ) -> TensorCellLivenessAnalysis {
     var cellToNode: [CellID: NodeID] = [:]
-    for (nodeId, tensorId) in graph.nodeToTensor.sorted(by: { $0.key < $1.key }) {
+    // Skip nodes a pass removed (GEMM rewrites, orphan removal) whose
+    // nodeToTensor entry lingers: a dead reshape sharing the cell would
+    // otherwise stand in for the producer and carry its (absent) temporality.
+    for (nodeId, tensorId) in graph.nodeToTensor.sorted(by: { $0.key < $1.key })
+    where graph.nodes[nodeId] != nil {
       if let tensor = graph.tensors[tensorId] {
         cellToNode[tensor.cellId] = nodeId
       }

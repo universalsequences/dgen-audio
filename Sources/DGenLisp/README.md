@@ -240,17 +240,27 @@ the patch (the prefix is `@name` unless `@file` overrides it). Under
 `train-effect` they start from those files when present, else from the
 standard LSTM initialization; compiling requires the files.
 
-A typical capture puts known linear structure around a small LSTM, e.g. a
-measured impulse response followed by a learned correction:
+`@lr SCALE` multiplies the learning rate for the form's weights (each scale
+gets its own optimizer); `fir` takes it too.
+
+### `(fir x N)`
 
 ```lisp
-(def ir (tensor @shape [1 4096] @file "ir.json"))      ; taps, time-reversed
-(def lin (sum (* (buffer x 4096) ir)))                  ; 4096-tap FIR
+(def lin (fir x 4096 @name "ir" @lr 0.02))   ; learnable 4096-tap FIR
 (out (+ lin (lstm 24 lin @name "core")) 1)
 ```
 
-`(buffer x N)` exposes the last N samples with the newest last, so FIR taps
-are stored reversed.
+An N-tap FIR whose taps are the learnable tensor `<name>.taps`, stored in
+`<prefix>.taps.json`. Taps are in window order: `(buffer x N)` exposes the
+last N samples with the newest last, so the taps are the impulse response
+reversed. Under `train-effect` they start from the file (e.g. a measured
+impulse response) or else from an identity impulse; compiling requires the
+file. Per-lane input (training) gives one FIR per lane.
+
+The patch above is the typical capture shape: known linear structure (a
+measured or learned impulse response) around a small LSTM that learns the
+nonlinear correction. Give the FIR a smaller `@lr` than the LSTM: with all
+4096 taps at the LSTM's rate the FIR overfits the training snippets.
 
 ### `(detach x)` and implicit solves
 

@@ -2,7 +2,7 @@ import DGen
 import DGenLazy
 import Foundation
 
-/// `(lstm H x @name "core" @layers 1 @seed 1)`: a NAM-style LSTM (stacked
+/// `(lstm H x @name "core" @layers 1 @seed 1 [@lr SCALE])`: a NAM-style LSTM (stacked
 /// layers + linear head) over a mono signal.
 ///
 /// Its weights are learnable tensors named `<name>.l<k>.wx|wh|b` and
@@ -34,26 +34,12 @@ extension LispEvaluator {
       return initialCache?[part]
     }
 
+    let lrScale = try learningRateScale(attributes, form: "lstm")
     func weight(_ part: String, _ shape: [Int]) throws -> Tensor {
-      let full = "\(name).\(part)"
-      let file = "\(prefix).\(part).json"
-      let url = URL(fileURLWithPath: file, relativeTo: sourceDirectory).standardizedFileURL
-      let fileData = try LSTMWeightFiles.load(url) { try loadTensorData(file: file, expectedShape: shape) }
-      if !learnableTensors.contains(where: { $0.name == full }) {
-        learnableTensors.append(LearnableTensorInfo(name: full, shape: shape, file: file, initKind: "file"))
-      }
-      if let dataset {
-        let leaf = try dataset.learnable(full, shape, fileData ?? initial(part), "file")
-        guard leaf.shape == shape else {
-          throw LispError.invalidArgument("lstm \(full): trainer supplied \(leaf.shape), expected \(shape)")
-        }
-        return leaf
-      }
-      guard let fileData else {
-        throw LispError.invalidArgument(
-          "lstm \(name): weight file \(file) not found (train it first with dgenlisp train-effect)")
-      }
-      return Tensor(fileData).reshape(shape)
+      try learnableWeight(
+        "\(name).\(part)", file: "\(prefix).\(part).json", shape: shape, form: "lstm",
+        lrScale: lrScale
+      ) { initial(part) }
     }
 
     var layers: [LSTMModel.Layer] = []
@@ -82,21 +68,3 @@ extension LispEvaluator {
     }
   }
 }
-
-/// Weight files are read on every evaluation of a patch (every training step
-/// under train-effect), so parsed data is cached by path and modification time.
-enum LSTMWeightFiles {
-  private static var cache: [String: (modified: Date, data: [Float])] = [:]
-
-  /// The file's data, or nil when it doesn't exist.
-  static func load(_ url: URL, _ read: () throws -> [Float]) throws -> [Float]? {
-    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-      let modified = attrs[.modificationDate] as? Date
-    else { return nil }
-    if let hit = cache[url.path], hit.modified == modified { return hit.data }
-    let data = try read()
-    cache[url.path] = (modified, data)
-    return data
-  }
-}
-
