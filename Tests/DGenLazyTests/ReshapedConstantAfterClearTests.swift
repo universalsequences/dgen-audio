@@ -9,7 +9,7 @@ import XCTest
 /// sampleRow), so after clearComputationGraph() its stale node ID aliased an
 /// unrelated node: wrong gradients, or a shape error when the alias was a
 /// different shape.
-final class ReshapedConstantAfterClearTests: XCTestCase {
+final class ReshapedConstantAfterClearTests: DGenTestCase {
   let frames = 512
 
   override func setUp() {

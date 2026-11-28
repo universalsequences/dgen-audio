@@ -10,7 +10,7 @@ import XCTest
 /// leaves under a trainer, constant file data when compiling, and a short
 /// training run on a synthetic capture improves held-out ESR and writes the
 /// weight files the compile path reads.
-final class EffectTrainerTests: XCTestCase {
+final class EffectTrainerTests: DGenTestCase {
   private var dir: URL!
 
   override func setUpWithError() throws {

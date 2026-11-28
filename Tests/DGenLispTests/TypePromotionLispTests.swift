@@ -11,7 +11,7 @@ import XCTest
 ///      signalTensor that downstream tensor ops (notably `matmul`) rejected;
 ///   2. shaping ops such as `triangle` only accepted scalar signals, so
 ///      `(triangle (phasor <tensor>))` failed even though `cos`/`sin` worked.
-final class TypePromotionLispTests: XCTestCase {
+final class TypePromotionLispTests: DGenTestCase {
   private var tempDir: URL!
 
   override func setUpWithError() throws {

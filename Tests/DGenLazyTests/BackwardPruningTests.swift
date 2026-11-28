@@ -6,7 +6,7 @@ import XCTest
 /// Backward pruning: a history no target reaches carries no gradient, so the reverse walk skips
 /// it (no BPTT carry, no frame-sequential backward block), and the remaining gradients are
 /// unchanged. Grad cells stay out of buffer reuse whether or not the graph has a recursion.
-final class BackwardPruningTests: XCTestCase {
+final class BackwardPruningTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

@@ -5,7 +5,7 @@ import XCTest
 
 /// `carryRecurrentState`: forward recurrent state survives between runs so a
 /// long stream trains in consecutive chunks (truncated BPTT).
-final class StreamingStateTests: XCTestCase {
+final class StreamingStateTests: DGenTestCase {
   private let N = 96, B = 2
 
   override func setUp() {

@@ -8,7 +8,7 @@ import XCTest
 /// Plan-event tests for the training lowering pass (spec §7):
 /// (a) fully learnable, (b) frozen f0, (c) unsupported sync node,
 /// (d) missing bounds — plus macro transparency of the freeze policy.
-final class TrainPlannerTests: XCTestCase {
+final class TrainPlannerTests: DGenTestCase {
     override func setUpWithError() throws {
         DGenConfig.backend = .c
         DGenConfig.sampleRate = 44100

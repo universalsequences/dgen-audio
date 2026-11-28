@@ -3,7 +3,7 @@ import XCTest
 
 @testable import DGenLazy
 
-final class MSEKernelProbeTests: XCTestCase {
+final class MSEKernelProbeTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.backend = .metal

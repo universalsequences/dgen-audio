@@ -6,7 +6,7 @@ import XCTest
 
 /// The dataset-training forms (DatasetForms.swift): identity-like in compiles, learnable leaves
 /// under a DatasetContext, and the one-shot lowering's refusal of frame-varying latches.
-final class DatasetFormsTests: XCTestCase {
+final class DatasetFormsTests: DGenTestCase {
   private var tempDir: URL!
   private let sr: Float = 1000
   private let frames = 64

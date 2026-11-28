@@ -9,7 +9,7 @@ import XCTest
 /// with garbage gradients (seen in a long batched training run: ~90 steps of loss 0.00000,
 /// then diverged weights). A GPU fault cannot be provoked deterministically here, so this
 /// pins the other half: ordinary runs must not report an error.
-final class MetalRunErrorSurfacingTests: XCTestCase {
+final class MetalRunErrorSurfacingTests: DGenTestCase {
   override func tearDown() {
     DGenConfig.maxFrameCount = DGenConfig.defaultFrameCount
     super.tearDown()

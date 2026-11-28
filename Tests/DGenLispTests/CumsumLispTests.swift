@@ -6,7 +6,7 @@ import XCTest
 
 /// Confirms the `cumsum` op is reachable from dgenlisp on static and per-frame
 /// tensors, with the optional `@axis` attribute (default: last axis).
-final class CumsumLispTests: XCTestCase {
+final class CumsumLispTests: DGenTestCase {
   private var tempDir: URL!
 
   override func setUpWithError() throws {

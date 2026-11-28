@@ -3,7 +3,7 @@ import XCTest
 
 @testable import DGenLazy
 
-final class TensorBiquadTests: XCTestCase {
+final class TensorBiquadTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.backend = .metal

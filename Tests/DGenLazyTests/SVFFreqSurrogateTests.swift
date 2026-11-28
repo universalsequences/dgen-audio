@@ -3,7 +3,7 @@ import XCTest
 @testable import DGen
 @testable import DGenLazy
 
-final class SVFFreqSurrogateTests: XCTestCase {
+final class SVFFreqSurrogateTests: DGenTestCase {
   private let n = 256
   private let hop = 64
   private let frames = 4096

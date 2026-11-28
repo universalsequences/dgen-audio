@@ -18,7 +18,7 @@ import XCTest
 /// On hop frames the state persists and accumulates (+size per hop after the ring
 /// fills); between hops the hop-gated value reads 0. Without `@hop` the same
 /// program ticks every frame (per-sample feedback, unchanged).
-final class HistoryHopGatingTests: XCTestCase {
+final class HistoryHopGatingTests: DGenTestCase {
   private var tempDir: URL!
 
   override func setUpWithError() throws {

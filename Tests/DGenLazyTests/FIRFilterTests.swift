@@ -3,7 +3,7 @@ import XCTest
 @testable import DGenLazy
 
 /// Tests for FIR (Finite Impulse Response) lowpass filtering using conv2d.
-final class FIRFilterTests: XCTestCase {
+final class FIRFilterTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

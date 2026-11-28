@@ -8,7 +8,7 @@ import XCTest
 /// sumAxis backward), so beyond 2^24 elements (here 48000 frames x [32, 16])
 /// reads/writes landed on rounded addresses and late-frame gradients were
 /// wrong (one element was off by 100%).
-final class FrameAwareOffsetPrecisionTests: XCTestCase {
+final class FrameAwareOffsetPrecisionTests: DGenTestCase {
   override func tearDown() {
     DGenConfig.maxFrameCount = DGenConfig.defaultFrameCount
     super.tearDown()

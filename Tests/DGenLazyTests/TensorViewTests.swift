@@ -4,7 +4,7 @@ import XCTest
 @testable import DGenLazy
 
 /// Tests for tensor view operations: reshape, transpose, shrink, pad, repeat, expand, conv2d
-final class TensorViewTests: XCTestCase {
+final class TensorViewTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

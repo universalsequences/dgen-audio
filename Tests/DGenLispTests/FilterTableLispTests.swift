@@ -18,7 +18,7 @@ import XCTest
 /// The 4x-overlap Hann-squared analysis/synthesis pair has a reconstruction gain
 /// of 1.5, so an all-pass response reproduces a unit tone at amplitude 1.5.
 /// Ratios below are always taken against that reference rather than against 1.
-final class FilterTableLispTests: XCTestCase {
+final class FilterTableLispTests: DGenTestCase {
   private var tempDir: URL!
 
   private let N = 64

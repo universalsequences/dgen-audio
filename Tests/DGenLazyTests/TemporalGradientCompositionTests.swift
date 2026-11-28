@@ -7,7 +7,7 @@ import XCTest
 /// suffix scan and history BPTT each pass finite differences on their own; these
 /// tests pin the point where enabling both reverse paths changes an unrelated
 /// parameter's gradient despite leaving the forward graph unchanged.
-final class TemporalGradientCompositionTests: XCTestCase {
+final class TemporalGradientCompositionTests: DGenTestCase {
   private let frames = 256
   private let detune: Float = 0.65
 

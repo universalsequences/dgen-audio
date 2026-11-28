@@ -7,7 +7,7 @@ import XCTest
 /// scalar filter parameter broadcast across lanes (whose gradient is a
 /// cross-lane sum) feeding an LSTM recurrence is compiled with cooperative
 /// mode on and off, and both must match central finite differences.
-final class CooperativeParityTests: XCTestCase {
+final class CooperativeParityTests: DGenTestCase {
   private let frames = 128, B = 4
 
   override func setUp() {

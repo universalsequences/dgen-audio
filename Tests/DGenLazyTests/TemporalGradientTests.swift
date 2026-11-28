@@ -5,7 +5,7 @@ import XCTest
 
 /// Finite-difference coverage for stateful operators whose current input affects
 /// future outputs. These checks fail with a local or frame-index-only derivative.
-final class TemporalGradientTests: XCTestCase {
+final class TemporalGradientTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.backend = .metal

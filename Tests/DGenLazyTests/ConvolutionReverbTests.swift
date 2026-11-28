@@ -6,7 +6,7 @@ import XCTest
 /// FFT-based convolution reverb using tensor ops.
 /// Convolution theorem: IFFT(FFT(x) · FFT(h)) = x * h (circular convolution)
 /// Complex multiply: (a+bi)(c+di) = (ac-bd) + (ad+bc)i
-final class ConvolutionReverbTests: XCTestCase {
+final class ConvolutionReverbTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

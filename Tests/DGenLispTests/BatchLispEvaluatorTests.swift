@@ -4,7 +4,7 @@ import XCTest
 @testable import DGen
 @testable import DGenLisp
 
-final class BatchLispEvaluatorTests: XCTestCase {
+final class BatchLispEvaluatorTests: DGenTestCase {
   override func tearDown() {
     DGenConfig.maxFrameCount = 4096
     DGenConfig.backend = .metal

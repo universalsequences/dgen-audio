@@ -3,7 +3,7 @@ import XCTest
 @testable import DGenLazy
 
 /// Audio ML experiments: learning audio synthesis parameters from spectral loss
-final class AudioMLTests: XCTestCase {
+final class AudioMLTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

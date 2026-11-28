@@ -9,7 +9,7 @@ import XCTest
 /// backward loop (N-1→0), enabling correct temporal gradient propagation through
 /// history() feedback. These tests compare BPTT gradients against analytical
 /// formulas and finite-difference numerical baselines.
-final class BPTTTests: XCTestCase {
+final class BPTTTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

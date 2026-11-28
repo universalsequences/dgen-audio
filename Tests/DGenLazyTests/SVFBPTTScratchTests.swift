@@ -9,7 +9,7 @@ import XCTest
 /// for its parameters (and everything upstream) must include the temporal
 /// recursion, exactly like the biquad after B1
 /// (docs/BIQUAD_BPTT_GRADIENT_BUG.md).
-final class SVFBPTTScratchTests: XCTestCase {
+final class SVFBPTTScratchTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

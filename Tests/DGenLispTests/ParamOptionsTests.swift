@@ -5,7 +5,7 @@ import DGenLazy
 /// `@options` declares a param a labeled discrete choice: inline labels are
 /// baked into the manifest, a tensor binding stays a reference the host
 /// re-resolves against the asset backing it.
-final class ParamOptionsTests: XCTestCase {
+final class ParamOptionsTests: DGenTestCase {
     private var tempDir: URL!
 
     override func setUpWithError() throws {

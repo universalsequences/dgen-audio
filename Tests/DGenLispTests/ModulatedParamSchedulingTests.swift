@@ -20,7 +20,7 @@ import XCTest
 ///     `SumOfMulFusionPass` moved the operand read into the reduce's block
 ///     while the producer still skipped its store (reads an untouched
 ///     allocation).
-final class ModulatedParamSchedulingTests: XCTestCase {
+final class ModulatedParamSchedulingTests: DGenTestCase {
   private var tempDir: URL!
   private var savedConfig: (backend: Backend, sampleRate: Float, maxFrameCount: Int)!
 

@@ -7,7 +7,7 @@ import XCTest
 /// sum's lazy cell. Tensor allocation once attributed the cell to such a dead
 /// node, allocated it without per-frame storage, and every frame of the
 /// frame-parallel FIR kernel raced on one [lanes] slot.
-final class LaneBufferGEMMTests: XCTestCase {
+final class LaneBufferGEMMTests: DGenTestCase {
   func testPerLaneFIRIntoLSTMMatchesFusedReference() throws {
     let W = 64, T = 512, B = 4
     let saved = DGenConfig.maxFrameCount

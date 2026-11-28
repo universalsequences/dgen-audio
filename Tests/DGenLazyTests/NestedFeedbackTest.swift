@@ -5,7 +5,7 @@ import XCTest
 /// Tests for identity-folding (x*1, x+0, x-0, x/1) interacting with
 /// cross-block dependencies. When an arithmetic identity is folded away,
 /// the node must still emit a UOp so `defineGlobal` propagates correctly.
-final class IdentityFoldingCrossBlockTests: XCTestCase {
+final class IdentityFoldingCrossBlockTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

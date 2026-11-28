@@ -7,7 +7,7 @@ import XCTest
 /// buffer(size) writes each frame's signal value into a flat history array
 /// and returns a [1, size] tensor view via a slidingWindow transform.
 /// Element i at frame f reads history[f - size + 1 + i], with out-of-bounds → 0.
-final class BufferTests: XCTestCase {
+final class BufferTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

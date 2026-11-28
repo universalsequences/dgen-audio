@@ -3,7 +3,7 @@ import XCTest
 
 @testable import DGenLazy
 
-final class SpectralMSEInteractionTests: XCTestCase {
+final class SpectralMSEInteractionTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.backend = .metal

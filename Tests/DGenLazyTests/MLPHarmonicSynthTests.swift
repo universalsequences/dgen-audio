@@ -4,7 +4,7 @@ import XCTest
 
 /// Single-layer linear -> peekRow -> Harmonic Synth teacher-student test using DGenLazy frontend
 /// Uses single-layer to avoid overparameterization issues that prevent convergence to zero loss
-final class MLPHarmonicSynthTests: XCTestCase {
+final class MLPHarmonicSynthTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

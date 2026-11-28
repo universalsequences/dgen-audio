@@ -5,7 +5,7 @@ import XCTest
 
 @testable import DGenLisp
 
-final class FilterSurrogateTests: XCTestCase {
+final class FilterSurrogateTests: DGenTestCase {
     func testLoweringRewritesCallsButKeepsMacroAndRenderAST() throws {
         DGenConfig.backend = .c
         DGenConfig.sampleRate = 8_000

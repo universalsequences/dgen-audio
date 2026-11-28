@@ -10,7 +10,7 @@ import enum DGen.Backend
 /// frame-aware view operand with its base strides, dropping the view's extra
 /// dims (x[i][0] read for every k). The same emitter serves C and Metal, so
 /// both backends are checked.
-final class FrameVaryingMatmulTests: XCTestCase {
+final class FrameVaryingMatmulTests: DGenTestCase {
   private let frameCount = 64
   private var savedBackend: Backend = .metal
   private var savedMaxFrames = 0

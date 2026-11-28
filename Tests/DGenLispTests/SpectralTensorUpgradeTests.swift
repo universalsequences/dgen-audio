@@ -3,7 +3,7 @@ import XCTest
 
 @testable import DGenLisp
 
-final class SpectralTensorUpgradeTests: XCTestCase {
+final class SpectralTensorUpgradeTests: DGenTestCase {
   private var tempDir: URL!
 
   override func setUpWithError() throws {

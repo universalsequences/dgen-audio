@@ -15,7 +15,7 @@ import XCTest
 ///   shape (scalars are lifted); it does not broadcast implicitly.
 /// - `write-history` accepts any value with the history's element count (same
 ///   row-major layout, e.g. `[8]` into `[8 1]`) and rejects everything else.
-final class TensorShapeErrorLispTests: XCTestCase {
+final class TensorShapeErrorLispTests: DGenTestCase {
   private var tempDir: URL!
 
   override func setUpWithError() throws {

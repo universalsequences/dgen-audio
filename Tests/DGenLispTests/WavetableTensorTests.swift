@@ -2,7 +2,7 @@ import XCTest
 @testable import DGenLisp
 import DGenLazy
 
-final class WavetableTensorTests: XCTestCase {
+final class WavetableTensorTests: DGenTestCase {
     private var tempDir: URL!
 
     override func setUpWithError() throws {

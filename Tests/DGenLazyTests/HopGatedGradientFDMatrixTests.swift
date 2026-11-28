@@ -13,7 +13,7 @@ import XCTest
 /// The matrix covers both axes that can drive the error: the hop size, and how
 /// the frame-rate operand reaches the multiply (a static `Tensor.param`, or a
 /// `sampleRow` of a `[frames, n]` param).
-final class HopGatedGradientFDMatrixTests: XCTestCase {
+final class HopGatedGradientFDMatrixTests: DGenTestCase {
   private let frameCount = 256
   private let N = 16
 

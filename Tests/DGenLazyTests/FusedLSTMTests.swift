@@ -7,7 +7,7 @@ import XCTest
 /// The fused Metal LSTM must agree with the graph-built `LSTMModel` (whose
 /// BPTT is pinned to finite differences in LSTMGradientTests) on outputs and
 /// on every parameter gradient, for 1- and 2-layer stacks.
-final class FusedLSTMTests: XCTestCase {
+final class FusedLSTMTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.backend = .metal

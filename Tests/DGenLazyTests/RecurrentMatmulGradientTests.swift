@@ -9,7 +9,7 @@ import XCTest
 /// Regression for the recurrence-closure bug: the matmul adjoint's per-frame
 /// `sumAxis` was treated as a closure boundary, splitting the reverse loop
 /// across forward-ordered kernels and silently truncating BPTT.
-final class RecurrentMatmulGradientTests: XCTestCase {
+final class RecurrentMatmulGradientTests: DGenTestCase {
   private let frames = 64, B = 2, H = 3
 
   override func setUp() {

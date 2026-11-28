@@ -3,7 +3,7 @@ import XCTest
 
 @testable import DGenLisp
 
-final class GatherLispTests: XCTestCase {
+final class GatherLispTests: DGenTestCase {
   private var tempDir: URL!
 
   override func setUpWithError() throws {

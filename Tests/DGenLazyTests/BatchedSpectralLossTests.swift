@@ -4,7 +4,7 @@ import XCTest
 @testable import DGenLazy
 
 /// Tests for batched spectral loss: [B]-shaped SignalTensors → scalar loss → [B] gradients.
-final class BatchedSpectralLossTests: XCTestCase {
+final class BatchedSpectralLossTests: DGenTestCase {
   private let sampleRate: Float = 2000.0
 
   private func configure(frames: Int) {

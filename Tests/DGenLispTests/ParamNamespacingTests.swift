@@ -2,7 +2,7 @@ import XCTest
 @testable import DGenLisp
 import DGenLazy
 
-final class ParamNamespacingTests: XCTestCase {
+final class ParamNamespacingTests: DGenTestCase {
     private func message(for error: Error) -> String {
         (error as? LispError)?.message ?? String(describing: error)
     }

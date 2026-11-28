@@ -11,7 +11,7 @@ import XCTest
 /// strides, so the view's extra dims were dropped: `x @ W` read `x[i][0]` for
 /// every k and gave [11 22 33] for [1 100] @ [[1 2 3] [10 20 30]]. Frame-
 /// invariant operands (hoisted out of the frame loop) were unaffected.
-final class FrameVaryingMatmulLispTests: XCTestCase {
+final class FrameVaryingMatmulLispTests: DGenTestCase {
   private var savedConfig: (Backend, Float, Int)!
 
   override func setUpWithError() throws {

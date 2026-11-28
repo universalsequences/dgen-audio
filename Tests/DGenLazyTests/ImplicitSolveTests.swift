@@ -7,7 +7,7 @@ import XCTest
 /// the exact solution value and exact implicit gradients (vs finite
 /// differences), for a static implicit nonlinearity and for an implicit
 /// recurrence (a circuit-style per-sample solve that depends on state).
-final class ImplicitSolveTests: XCTestCase {
+final class ImplicitSolveTests: DGenTestCase {
   private let frames = 128
 
   override func setUp() {

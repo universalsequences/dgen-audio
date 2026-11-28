@@ -4,7 +4,7 @@ import XCTest
 
 /// Tests for the C (CPU) backend via DGenLazy realize()
 /// Note: C backend requires frameCount divisible by 4 (SIMD constraint)
-final class CBackendTests: XCTestCase {
+final class CBackendTests: DGenTestCase {
 
     override func setUp() {
         super.setUp()

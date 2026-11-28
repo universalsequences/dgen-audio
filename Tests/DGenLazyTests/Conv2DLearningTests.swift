@@ -3,7 +3,7 @@ import XCTest
 @testable import DGenLazy
 
 /// Tests for conv2d and the underlying windows (im2col) operation.
-final class Conv2DLearningTests: XCTestCase {
+final class Conv2DLearningTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

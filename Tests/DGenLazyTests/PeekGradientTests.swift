@@ -3,7 +3,7 @@ import Foundation
 
 @testable import DGenLazy
 
-final class PeekGradientTests: XCTestCase {
+final class PeekGradientTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.sampleRate = 2000.0

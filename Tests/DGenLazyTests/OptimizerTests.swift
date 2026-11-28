@@ -3,7 +3,7 @@ import XCTest
 
 @testable import DGenLazy
 
-final class OptimizerTests: XCTestCase {
+final class OptimizerTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

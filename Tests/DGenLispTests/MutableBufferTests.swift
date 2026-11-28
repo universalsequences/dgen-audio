@@ -5,7 +5,7 @@ import XCTest
 @testable import DGenLazy
 @testable import DGenLisp
 
-final class MutableBufferTests: XCTestCase {
+final class MutableBufferTests: DGenTestCase {
   private func render(_ source: String, blockSize: Int) throws -> [Float] {
     let previousBackend = DGenConfig.backend
     let previousRate = DGenConfig.sampleRate

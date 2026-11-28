@@ -17,7 +17,7 @@ import DGenLazy
 /// assigned the same physical region as the `/ 12` intermediate. The intermediate is recomputed
 /// in a per-`process()` preamble, so every block start stomped the phase back to `t/12` and the
 /// oscillators restarted each block (audible buzz at sr/blockSize).
-final class StatefulTensorStateAliasingTests: XCTestCase {
+final class StatefulTensorStateAliasingTests: DGenTestCase {
   private var savedBackend: Backend!
   private var savedSampleRate: Float!
   private var savedMaxFrameCount: Int!

@@ -8,7 +8,7 @@ import XCTest
 /// `bindingShapes` / `failedForm`: what a patch editor reads to draw tensor
 /// (multichannel) cables and to mark the node an error came from. A patch
 /// editor emits one top-level form per node, so top-level bindings are nodes.
-final class BindingShapesLispTests: XCTestCase {
+final class BindingShapesLispTests: DGenTestCase {
   private var tempDir: URL!
 
   override func setUpWithError() throws {

@@ -6,7 +6,7 @@ import XCTest
 @testable import DGenLisp
 
 /// Behavioral tests for exclusive scalar execution regions and inactive modulation.
-final class ExecutionGateTests: XCTestCase {
+final class ExecutionGateTests: DGenTestCase {
   private var tempDir: URL!
   private let toggles = ["DGEN_NO_DCE", "DGEN_NO_STATIC_HOIST", "DGEN_NO_COALESCE"]
   private var savedConfig: (backend: Backend, sampleRate: Float, maxFrameCount: Int)!

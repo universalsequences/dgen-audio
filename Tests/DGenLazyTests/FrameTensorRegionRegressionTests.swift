@@ -5,7 +5,7 @@ import XCTest
 
 /// Regressions found while building Examples/ModalSnareAD (closed-form [B,K]
 /// modal banks driven by a frame-parallel clock).
-final class FrameTensorRegionRegressionTests: XCTestCase {
+final class FrameTensorRegionRegressionTests: DGenTestCase {
   let frames = 512
   let sr: Float = 48_000
 

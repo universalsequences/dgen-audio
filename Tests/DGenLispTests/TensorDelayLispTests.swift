@@ -8,7 +8,7 @@ import XCTest
 /// Evaluator-level tests for tensor-aware `delay`:
 /// `(delay <tensor> <time>)` builds per-lane delay lines, `@max-delay`
 /// bounds the per-lane buffer, and misuse produces actionable errors.
-final class TensorDelayLispTests: XCTestCase {
+final class TensorDelayLispTests: DGenTestCase {
   private var tempDir: URL!
 
   override func setUpWithError() throws {

@@ -24,7 +24,7 @@ import XCTest
 /// 0 — a hop value is only defined on its hop frame; real spectral pipelines
 /// consume it inside the hop region (multiply → IFFT → overlapAdd, where the OLA
 /// ring holds per frame). So we assert on the hop-frame samples, not the gaps.
-final class TensorHistoryHopGatingTests: XCTestCase {
+final class TensorHistoryHopGatingTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

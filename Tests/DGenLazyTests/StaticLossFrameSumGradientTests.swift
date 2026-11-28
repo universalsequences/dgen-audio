@@ -9,7 +9,7 @@ import XCTest
 /// gradient, exactly as a frame-varying loss gets the sum of its per-frame gradients.
 /// Otherwise mixing a static regulariser with an audio loss in one graph silently
 /// re-weights it by 1/N.
-final class StaticLossFrameSumGradientTests: XCTestCase {
+final class StaticLossFrameSumGradientTests: DGenTestCase {
   override func tearDown() {
     DGenConfig.maxFrameCount = DGenConfig.defaultFrameCount
     super.tearDown()

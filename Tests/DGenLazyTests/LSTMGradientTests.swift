@@ -6,7 +6,7 @@ import XCTest
 /// BPTT through the NAM-style `LSTMModel`: autograd must match central finite
 /// differences for every weight group (input, recurrent, bias, head), across
 /// one and two stacked layers, and Adam must pull a student toward a teacher.
-final class LSTMGradientTests: XCTestCase {
+final class LSTMGradientTests: DGenTestCase {
   private let frames = 96
   private let lanes = 2
   private let hidden = 3

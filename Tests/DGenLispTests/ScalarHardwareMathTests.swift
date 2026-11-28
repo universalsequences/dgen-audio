@@ -5,7 +5,7 @@ import XCTest
 @testable import DGenLazy
 @testable import DGenLisp
 
-final class ScalarHardwareMathTests: XCTestCase {
+final class ScalarHardwareMathTests: DGenTestCase {
   func testHardwareMathInFeedbackMatchesSignedReferenceAcrossPartitions() throws {
     let saved = (DGenConfig.backend, DGenConfig.sampleRate, DGenConfig.maxFrameCount)
     defer {

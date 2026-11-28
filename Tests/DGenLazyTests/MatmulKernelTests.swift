@@ -6,7 +6,7 @@ import XCTest
 
 /// Focused tests for matmul kernel generation and correctness.
 /// Goal: understand what the compiler generates and identify fusion opportunities.
-final class MatmulKernelTests: XCTestCase {
+final class MatmulKernelTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

@@ -2,7 +2,7 @@ import XCTest
 @testable import DGenLazy
 @testable import DGen
 
-final class KernelAnalysisTests: XCTestCase {
+final class KernelAnalysisTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

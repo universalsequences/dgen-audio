@@ -11,7 +11,7 @@ import XCTest
 /// reverse-time BPTT recurrence. Each temporal path passes finite differences
 /// on its own; these tests pin the composition, where the consolidated tensor
 /// BPTT block must execute after the temporalGradRead that feeds it.
-final class TensorTemporalGradientCompositionTests: XCTestCase {
+final class TensorTemporalGradientCompositionTests: DGenTestCase {
   private let frames = 256
   private let lanes = 2
   private let baseFreqs: [Float] = [55.0, 63.0]

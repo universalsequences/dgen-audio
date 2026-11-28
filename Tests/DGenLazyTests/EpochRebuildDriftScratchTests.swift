@@ -6,7 +6,7 @@ import XCTest
 /// Does the tinygrad-style rebuild-per-epoch loop return the same loss for
 /// identical params? Uses the monologue-style SVF voice (Signal.history()
 /// cells + statefulPhasor + accum) against a fixed tensor target.
-final class EpochRebuildDriftScratchTests: XCTestCase {
+final class EpochRebuildDriftScratchTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.maxFrameCount = 32768
