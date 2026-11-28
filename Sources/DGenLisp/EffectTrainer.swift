@@ -236,6 +236,12 @@ enum TrainEffectCommand {
       FileHandle.standardError.write(Data("train-effect: warning: learnable \(info.name) has no @file; its trained values will not be saved\n".utf8))
     }
     print(String(format: "initial held-out ESR %.4f", initial))
+    // The starting weights compete too: a run that only gets worse (a too-high
+    // learning rate, an unstable filter) keeps what it started from.
+    if initial.isFinite {
+      best = initial
+      try save()
+    }
     for step in 0..<o.steps {
       if inStream == 0 {
         let limit = max(0, n - o.stream * T)
