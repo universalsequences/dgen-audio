@@ -220,6 +220,8 @@ class LispEvaluator {
 
   /// Attached by `train-dataset`; nil in compiles, where every dataset form is identity-like.
   var dataset: DatasetContext?
+  /// `(learn ...)` values by name: every use of a name is the same graph value.
+  var learnedScalars: [String: EvalResult] = [:]
   var rowLayouts: [String: RowLayout] = [:]
   var learnableTensors: [LearnableTensorInfo] = []
   var latentTables: [LatentTableInfo] = []

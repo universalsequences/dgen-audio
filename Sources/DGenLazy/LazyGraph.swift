@@ -192,10 +192,41 @@ public class LazyGraph {
     runtimeCache = nil
   }
 
-  /// Create a node in the underlying graph
+  /// Pure nodes created so far, by op and inputs (hash-consing).
+  private var pureNodes: [PureNodeKey: NodeID] = [:]
+  private struct PureNodeKey: Hashable {
+    let op: String
+    let inputs: [NodeID]
+  }
+
+  /// Ops a node can share: no side effects, no state cell, value fixed by op and inputs.
+  private static func isShareable(_ op: LazyOp) -> Bool {
+    switch op {
+    case .add, .sub, .div, .mul, .abs, .sign, .sin, .cos, .tan, .atan, .tanh, .exp, .log,
+      .log10, .sqrt, .atan2, .gt, .gte, .lte, .lt, .eq, .gswitch, .mix, .pow, .floor, .ceil,
+      .round, .mod, .min, .max, .and, .or, .xor, .neg, .detach, .constant:
+      return true
+    default:
+      return false
+    }
+  }
+
+  /// Create a node in the underlying graph. A pure op with the same inputs as
+  /// an existing node returns that node: front ends that substitute expressions
+  /// (dgenlisp macros, unrolled Newton solves) otherwise duplicate whole
+  /// subgraphs, and the backward pass and every kernel duplicate them again.
   internal func node(_ op: LazyOp, _ inputs: [NodeID] = []) -> NodeID {
     markDirty()
-    return graph.n(op, inputs)
+    guard Self.isShareable(op) else { return graph.n(op, inputs) }
+    let key = PureNodeKey(op: String(describing: op), inputs: inputs)
+    if let id = pureNodes[key], let existing = graph.nodes[id], existing.inputs == inputs,
+      String(describing: existing.op) == key.op
+    {
+      return id
+    }
+    let id = graph.n(op, inputs)
+    pureNodes[key] = id
+    return id
   }
 
   /// Allocate a memory cell
@@ -269,6 +300,7 @@ public class LazyGraph {
     // of cell ID space across training epochs.
     graph.nodes.removeAll()
     graph.resetCounters()
+    pureNodes.removeAll()
 
     // 2. Clear all tensors - refresh() will recreate them
     graph.tensors.removeAll()

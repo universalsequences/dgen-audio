@@ -27,6 +27,8 @@ extension LispEvaluator {
       }.joined()
     default: throw LispError.invalidArgument("learn: the name must be a string, symbol, or list of parts")
     }
+    let memoKey = name + attributes.map { "\($0.name)=\($0.value)" }.joined(separator: ",")
+    if let value = learnedScalars[memoKey] { return value }
     let initial = try requireFloat(evaluateAST(args[1]))
     let file = attrValue(attributes, "@file").map(unquote) ?? "\(name).json"
     let lrScale = try learningRateScale(attributes, form: "learn")
@@ -42,6 +44,7 @@ extension LispEvaluator {
       guard let hi = Double(raw) else { throw LispError.invalidArgument("learn \(name): @max must be a number") }
       value = DGenLazy.min(value, hi)
     }
+    learnedScalars[memoKey] = .tensor(value)
     return .tensor(value)
   }
 }
