@@ -19,6 +19,8 @@ enum TrainEffectCommand {
     var patch = ""
     var input = ""
     var target = ""
+    /// Optional conditioning signal (a knob setting per sample), read as `(in 2)`.
+    var cond = ""
     var frames = 4096
     var warm = 1024
     var batch = 16
@@ -31,7 +33,7 @@ enum TrainEffectCommand {
 
   static let usage = """
     usage: dgenlisp train-effect --patch fx.lisp --input in.wav --target out.wav
-             [--frames 4096] [--warm 1024] [--batch 16] [--steps 2000] [--lr 0.003]
+             [--cond knob.wav] [--frames 4096] [--warm 1024] [--batch 16] [--steps 2000] [--lr 0.003]
              [--stream K] [--eval-every 100] [--holdout-every 5]
     """
 
@@ -53,6 +55,7 @@ enum TrainEffectCommand {
       case "--patch": o.patch = next()
       case "--input": o.input = next()
       case "--target": o.target = next()
+      case "--cond": o.cond = next()
       case "--frames": o.frames = int(64)
       case "--warm": o.warm = int(0)
       case "--batch": o.batch = int(1)
@@ -89,7 +92,13 @@ enum TrainEffectCommand {
     let (x, srIn) = try AudioFile.load(url: URL(fileURLWithPath: o.input))
     let (t, srT) = try AudioFile.load(url: URL(fileURLWithPath: o.target))
     guard srIn == srT else { throw TrainProtocolError("input is \(srIn) Hz but target is \(srT) Hz") }
-    let n = min(x.count, t.count)
+    var c: [Float]? = nil
+    if !o.cond.isEmpty {
+      let (cs, srC) = try AudioFile.load(url: URL(fileURLWithPath: o.cond))
+      guard srC == srIn else { throw TrainProtocolError("cond is \(srC) Hz but input is \(srIn) Hz") }
+      c = cs
+    }
+    let n = min(x.count, t.count, c?.count ?? Int.max)
     let sr = srIn
     let patchURL = URL(fileURLWithPath: o.patch)
     let patchDir = patchURL.deletingLastPathComponent()
@@ -172,6 +181,7 @@ enum TrainEffectCommand {
         },
         latentRows: { name, _ in throw TrainProtocolError("latent-table \(name) is not supported by train-effect") })
       ctx.audioInputs = [0: table(x, st).sampleRow(ph)]
+      if let c { ctx.audioInputs[1] = table(c, st).sampleRow(ph) }
       let ev = LispEvaluator(sourceDirectory: patchDir)
       ev.dataset = ctx
       try ev.evaluate(nodes: nodes)

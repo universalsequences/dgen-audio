@@ -188,6 +188,61 @@ final class EffectTrainerTests: DGenTestCase {
     for (a, b) in zip(learned, truth) { XCTAssertEqual(a, b, accuracy: 0.03) }
   }
 
+  /// train-effect recovers the component values of a small stateful circuit:
+  /// a one-pole high-pass (per-lane `make-history`), a drive set by a
+  /// conditioning input (`--cond` read as `(in 2)`), and a biased tanh, all
+  /// declared with `(learn ...)` (one named through a macro's name parts).
+  func testTrainEffectRecoversCircuitParameters() throws {
+    let sr = 8000, n = sr * 30
+    let (gTrue, kTrue, bTrue, oTrue): (Float, Float, Float, Float) = (0.05, 2.0, 0.3, 0.5)
+    var rng = LCG(state: 5)
+    let x = (0..<n).map { _ in rng.uniform(-0.5, 0.5) }
+    let knob = (0..<n).map { i in Float(i / (sr * 5) % 3) * 0.5 }  // 0, 0.5, 1 in 5 s blocks
+    var y = [Float](repeating: 0, count: n)
+    var s: Float = 0
+    for i in 0..<n {
+      let v = (x[i] - s) * gTrue, lp = v + s
+      s = lp + v
+      y[i] = oTrue * (tanh(kTrue * (1 + knob[i]) * (x[i] - lp) + bTrue) - tanh(bTrue))
+    }
+    try MiniWav.write(url: dir.appendingPathComponent("in.wav"), samples: x, sampleRate: sr)
+    try MiniWav.write(url: dir.appendingPathComponent("knob.wav"), samples: knob, sampleRate: sr)
+    try MiniWav.write(url: dir.appendingPathComponent("out.wav"), samples: y, sampleRate: sr)
+    let patch = """
+      (defmacro onepole-hp (x nm g0)
+        (make-history s)
+        (def v (* (- x (read-history s)) (exp (learn (nm ".lg") g0))))
+        (def lp (+ v (read-history s)))
+        (write-history s (+ lp v))
+        (- x lp))
+      (def b (learn "b" 0))
+      (def hp (onepole-hp (in 1) "hp" -1.5))
+      (out (* (learn "o" 1) (- (tanh (+ (* (* (learn "k" 1) (+ 1 (in 2))) hp) b)) (tanh b))) 1)
+      """
+    try patch.write(to: dir.appendingPathComponent("fx.lisp"), atomically: true, encoding: .utf8)
+    var o = TrainEffectCommand.Options()
+    o.patch = dir.appendingPathComponent("fx.lisp").path
+    o.input = dir.appendingPathComponent("in.wav").path
+    o.cond = dir.appendingPathComponent("knob.wav").path
+    o.target = dir.appendingPathComponent("out.wav").path
+    o.frames = 512
+    o.warm = 64
+    o.batch = 8
+    o.steps = 1500
+    o.lr = 0.05
+    o.evalEvery = 250
+    let log = try TrainEffectCommand.train(o)
+    XCTAssertLessThan(log.best, 1e-4, "held-out ESR \(log.initial) -> \(log.best)")
+    func learned(_ name: String) throws -> Float {
+      let json = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("\(name).json"))) as! [String: Any]
+      return (json["data"] as! [NSNumber])[0].floatValue
+    }
+    XCTAssertEqual(exp(try learned("hp.lg")), gTrue, accuracy: 0.002)
+    XCTAssertEqual(try learned("k"), kTrue, accuracy: 0.02)
+    XCTAssertEqual(try learned("b"), bTrue, accuracy: 0.01)
+    XCTAssertEqual(try learned("o"), oTrue, accuracy: 0.01)
+  }
+
   /// WeightFiles cache must still enforce shape mismatches when a patch changes
   /// size while pointing at an existing file, and invalidate on rewrite.
   func testWeightFileCacheChecksShapeAndInvalidation() throws {

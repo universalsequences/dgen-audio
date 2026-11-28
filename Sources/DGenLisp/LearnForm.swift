@@ -1,0 +1,47 @@
+import DGen
+import DGenLazy
+import Foundation
+
+/// `(learn "name" INIT [@file PATH] [@lr SCALE] [@min LO] [@max HI])`: one
+/// learnable scalar (a component value, a gain, a filter coefficient) stored as
+/// a one-element tensor in `<name>.json` (or `@file`). Under a trainer it is a
+/// parameter leaf initialized from the file, else from INIT; compiling loads it
+/// as a constant. `@min`/`@max` clamp the value where it is used (no gradient
+/// past a bound). The result broadcasts over per-lane training signals.
+extension LispEvaluator {
+  func evalLearn(_ args: [ASTNode], attributes: [(name: String, value: String)]) throws -> EvalResult {
+    guard args.count == 2 else {
+      throw LispError.invalidArgument("learn takes (learn \"name\" INIT [@lr S] [@min LO] [@max HI])")
+    }
+    // The name is a string/symbol, or a list of parts that are concatenated so a
+    // macro can derive names from an argument: (learn (prefix ".cutoff") 0.1).
+    let name: String
+    switch args[0] {
+    case .atom(let raw): name = unquote(raw)
+    case .list(let parts):
+      name = try parts.map { part -> String in
+        guard case .atom(let raw) = part else {
+          throw LispError.invalidArgument("learn: name parts must be strings or symbols")
+        }
+        return unquote(raw)
+      }.joined()
+    default: throw LispError.invalidArgument("learn: the name must be a string, symbol, or list of parts")
+    }
+    let initial = try requireFloat(evaluateAST(args[1]))
+    let file = attrValue(attributes, "@file").map(unquote) ?? "\(name).json"
+    let lrScale = try learningRateScale(attributes, form: "learn")
+    let weight = try learnableWeight(name, file: file, shape: [1], form: "learn", lrScale: lrScale) {
+      [initial]
+    }
+    var value = weight.sum()
+    if let raw = attrValue(attributes, "@min") {
+      guard let lo = Double(raw) else { throw LispError.invalidArgument("learn \(name): @min must be a number") }
+      value = DGenLazy.max(value, lo)
+    }
+    if let raw = attrValue(attributes, "@max") {
+      guard let hi = Double(raw) else { throw LispError.invalidArgument("learn \(name): @max must be a number") }
+      value = DGenLazy.min(value, hi)
+    }
+    return .tensor(value)
+  }
+}

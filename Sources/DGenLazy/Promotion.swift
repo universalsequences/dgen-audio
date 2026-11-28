@@ -21,6 +21,18 @@ extension SignalTensor {
       requiresGrad: t.requiresGrad, tensorId: t.tensorId)
   }
 
+  /// Lift a one-element `Tensor` (a scalar learnable, a full `sum()`) so it
+  /// broadcasts over `shape`, e.g. over every lane of a per-lane signal. A
+  /// scalar-shaped node broadcasts as is; a real one-element tensor is
+  /// reshaped and expanded.
+  public static func lift(_ t: Tensor, broadcastTo shape: Shape) -> SignalTensor {
+    precondition(t.size == 1, "lift(_:broadcastTo:) needs a one-element tensor")
+    if let node = t.graph.graph.nodes[t.nodeId], case .tensor = node.shape {
+      return lift(t.reshape(Array(repeating: 1, count: shape.count)).expand(shape))
+    }
+    return SignalTensor(nodeId: t.nodeId, graph: t.graph, shape: shape, requiresGrad: t.requiresGrad)
+  }
+
   /// View a scalar `Signal` as a `SignalTensor` broadcast over `shape`.
   ///
   /// The underlying node stays scalar-shaped; DGen broadcasts it elementwise

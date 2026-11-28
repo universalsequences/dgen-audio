@@ -209,7 +209,7 @@ sample.
 ```bash
 dgenlisp train-effect --patch fx.lisp --input dry.wav --target wet.wav \
   [--frames 4096] [--warm 1024] [--batch 16] [--steps 2000] [--lr 0.003] \
-  [--stream K] [--eval-every 100] [--holdout-every 5]
+  [--cond knob.wav] [--stream K] [--eval-every 100] [--holdout-every 5]
 ```
 
 - The patch reads the audio with `(in 1)` and ends with `(out y 1)`. During
@@ -219,6 +219,10 @@ dgenlisp train-effect --patch fx.lisp --input dry.wav --target wet.wav \
   `--warm` samples of each snippet so state can settle.
 - Every `--holdout-every`-th one-second block is held out; held-out ESR is
   printed every `--eval-every` steps and the best weights are kept.
+- `--cond knob.wav` supplies a conditioning signal, sample-aligned with the
+  input and read as `(in 2)`: e.g. the setting of a drive knob, with renders at
+  several settings concatenated, so one patch learns how the device responds
+  across the knob's range.
 - `--stream K` trains K consecutive snippets per lane with recurrent state
   carried between them (truncated BPTT), for effects whose memory is longer
   than one snippet.
@@ -261,6 +265,29 @@ The patch above is the typical capture shape: known linear structure (a
 measured or learned impulse response) around a small LSTM that learns the
 nonlinear correction. Give the FIR a smaller `@lr` than the LSTM: with all
 4096 taps at the LSTM's rate the FIR overfits the training snippets.
+
+### `(learn "name" INIT)`
+
+```lisp
+(def g (exp (learn "hp.cutoff" -6.1)))        ; log-parameterized coefficient
+(def drive (learn "drive" 1 @min 0.1 @max 20))
+(defmacro onepole-hp (x nm g0)                ; name parts are concatenated,
+  (make-history s)                            ; so a macro can name its own
+  (def v (* (- x (read-history s)) (exp (learn (nm ".g") g0))))  ; parameters
+  (def lp (+ v (read-history s)))
+  (write-history s (+ lp v))
+  (- x lp))
+```
+
+One learnable scalar (a component value, a gain, a filter coefficient),
+stored as a one-element tensor in `<name>.json` (or `@file`). Under
+`train-effect` it starts from the file, else from INIT; compiling loads the
+file. `@lr` scales its learning rate; `@min`/`@max` clamp it where it is used.
+With `learn` and per-lane `make-history` state, a patch can be a circuit model
+(filters, waveshapers, implicit solves) whose component values are fitted to a
+recording. Cutoffs and other positive, wide-range values train best in log
+space, as above; filters also train far better from an initial guess fitted to
+the measured frequency response than from a generic one.
 
 ### `(detach x)` and implicit solves
 

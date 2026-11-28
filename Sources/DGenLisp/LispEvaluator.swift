@@ -601,7 +601,9 @@ class LispEvaluator {
       }
       return .none
     }
-    if let lanes = batchLaneCount {
+    // Batched evaluation and dataset trainers (train-effect) run one lane per
+    // row, so a scalar history keeps one state per lane.
+    if let lanes = batchLaneCount ?? dataset?.rows {
       tensorHistoryBindings[name] = TensorHistory(shape: [lanes])
       return .none
     }
@@ -666,7 +668,14 @@ class LispEvaluator {
   private func writeTensorHistoryValue(
     _ history: TensorHistory, valueNode: ASTNode
   ) throws -> EvalResult {
-    let value = try evaluateAST(valueNode)
+    var value = promoteToValue(try evaluateAST(valueNode))
+    // A scalar written into a per-lane history is the same value in every lane.
+    let count = history.shape.reduce(1, *)
+    switch value {
+    case .signal(let s): value = .signalTensor(Tensor([Float](repeating: 1, count: count)).reshape(history.shape) * s)
+    case .float(let f): value = .tensor(Tensor([Float](repeating: f, count: count)).reshape(history.shape))
+    default: break
+    }
     // The history write copies `value` element by element into the history's
     // storage, iterating over the VALUE's shape. A value with a different
     // element count overruns (or under-fills) the history cell, e.g. a [8 8]
@@ -956,6 +965,8 @@ class LispEvaluator {
       return try evalLSTM(regularArgs, attributes: attributePairs)
     case "fir":
       return try evalFIR(regularArgs, attributes: attributePairs)
+    case "learn":
+      return try evalLearn(regularArgs, attributes: attributePairs)
     case "detach":
       // Stop-gradient: identity forward, no gradient (implicit-solve / IFT steps).
       guard regularArgs.count == 1 else { throw LispError.invalidArgument("detach takes one argument") }
@@ -1311,6 +1322,10 @@ class LispEvaluator {
   ) throws -> SignalTensor {
     switch value {
     case .signalTensor(let st): return st
+    case .tensor(let t) where t.size == 1 && t.shape != shape && !shape.isEmpty:
+      // A one-element tensor (a scalar learnable, `(sum t)`) broadcasts over
+      // the other operand, e.g. every lane of a per-lane training signal.
+      return SignalTensor.lift(t, broadcastTo: shape)
     case .tensor(let t): return SignalTensor.lift(t)
     case .signal(let s): return SignalTensor.lift(s, shape: shape)
     case .float(let f): return SignalTensor.lift(Signal.constant(f), shape: shape)
