@@ -166,6 +166,7 @@ public enum Op {
   case threadgroupRead(scratchId: Int, Lazy)    // read scratch_N[offset]
   case threadgroupWrite(scratchId: Int, Lazy, Lazy)   // scratch_N[offset] = value
   case threadgroupBarrier  // threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  case threadgroupDeviceBarrier  // threadgroup_barrier(mem_device | mem_threadgroup) — cooperative regions
 
   public var isDefineGlobal: Bool {
     if case .defineGlobal = self { return true }

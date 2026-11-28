@@ -215,6 +215,8 @@ extension UOp {
             opStr = "\(ANSI.cyan)threadgroupWrite\(ANSI.reset)(scratch=\(scratchId), \(offset), \(value))"
         case .threadgroupBarrier:
             opStr = "\(ANSI.magenta)threadgroupBarrier\(ANSI.reset)"
+        case .threadgroupDeviceBarrier:
+            opStr = "\(ANSI.magenta)threadgroupDeviceBarrier\(ANSI.reset)"
         case .threadIndexInThreadgroup:
             opStr = "\(ANSI.magenta)tidInThreadgroup\(ANSI.reset)"
         case .simdgroupIndexInThreadgroup:

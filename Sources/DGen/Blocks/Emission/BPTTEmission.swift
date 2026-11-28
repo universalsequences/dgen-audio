@@ -136,7 +136,7 @@ private func allocatePerFrameStorageCells(
   g: Graph
 ) -> [NodeID: CellID] {
   var perFrameCells: [NodeID: CellID] = [:]
-  for nodeId in forwardValuesNeeded {
+  for nodeId in forwardValuesNeeded.sorted() {  // sorted: cell ids must be deterministic (kernel-source caching)
     guard let lz = ctx.values[nodeId] else { continue }
     switch lz {
     case .variable:

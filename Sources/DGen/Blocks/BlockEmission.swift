@@ -345,9 +345,13 @@ private func emitBlockBodyUOps(
     let bpttLane = StatefulTensorParallelPolicy.decideDetachedBPTTBackward(
       block: block, graph: g, backend: backend)
     // Use specialized emission with per-shape element loops.
+    let coop = StatefulTensorParallelPolicy.decideCooperative(
+      block: block, graph: g, backend: backend)
     let shapeAwareUOps = try emitScalarBlockWithShapeTransitions(
       ctx: ctx, block: block, blocks: blocks, g: g, transitions: shapeTransitions,
-      backend: backend, laneParallel: bpttLane.enabled, index: index
+      backend: backend, laneParallel: bpttLane.enabled,
+      cooperativeThreads: coop.enabled ? coop.tensorSize : nil,
+      cooperativeGroups: coop.groups, index: index
     )
     for nodeId in block.nodes {
       emittedNodes.insert(nodeId)

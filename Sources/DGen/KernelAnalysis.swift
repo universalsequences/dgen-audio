@@ -77,7 +77,7 @@ private func classify(_ op: Op) -> OpClass {
        .expandAxisMarker, .beginHopCheck, .endHopCheck,
        .beginReverseLoop, .threadgroupPositionX, .threadgroupPositionY, .threadgroupPositionZ,
        .threadIndexInThreadgroup, .simdgroupIndexInThreadgroup,
-       .threadgroupArrayDecl, .threadgroupBarrier:
+       .threadgroupArrayDecl, .threadgroupBarrier, .threadgroupDeviceBarrier:
     return .control
 
   // GEMM simdgroup ops — multiply-accumulate is the core compute

@@ -150,8 +150,34 @@ extension GraphPrepPasses {
   /// Handles both forward patterns (broadcast size-1 dims) and backward patterns
   /// (expandAxis from sumAxis backward).
   static func gemmPass(graph: Graph, strategy: GEMMStrategy = .registerTiled) {
+    // GEMM kernels need their own parallel dispatch. A matmul fed by history
+    // feedback (an audio-rate RNN: h[t] = f(h[t-1] @ W)) runs inside the
+    // frame-sequential recurrence block, where no tensor loop index exists, so it
+    // must stay on the generic sumAxis(mul) path that emits inline.
+    // Nodes downstream of any history read/write: iterative sweeps in node-id
+    // order (usually one, since inputs are created before consumers) repeated
+    // until nothing changes, so rewritten nodes can't be missed.
+    var historyDownstream = Set<NodeID>()
+    let order = graph.nodes.keys.sorted()
+    var changed = true
+    while changed {
+      changed = false
+      for id in order where !historyDownstream.contains(id) {
+        guard let n = graph.nodes[id] else { continue }
+        var hit = false
+        switch n.op {
+        case .historyRead, .historyWrite: hit = true
+        default: hit = n.inputs.contains(where: historyDownstream.contains)
+        }
+        if hit { historyDownstream.insert(id); changed = true }
+      }
+    }
+    func dependsOnHistory(_ id: NodeID) -> Bool { historyDownstream.contains(id) }
     for nodeId in graph.nodes.keys.sorted() {
       guard let node = graph.nodes[nodeId] else { continue }
+      if case .sumAxis = node.op, let m = graph.nodes[node.inputs.first ?? -1], case .mul = m.op,
+        m.inputs.contains(where: dependsOnHistory)
+      { continue }
       guard node.inputs.count == 1,
         let mulNode = graph.nodes[node.inputs[0]]
       else { continue }

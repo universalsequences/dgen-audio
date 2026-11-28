@@ -146,7 +146,10 @@ extension Graph {
     // carry cell for the previous frame to read. A history whose written value no target
     // reaches carries no gradient: its read may still pick up a gradient from an on-path
     // consumer, but no backward ever reads that carry, so it is skipped.
-    for (nodeId, node) in nodes {
+    // Sorted: this allocates carry cells and nodes, so dictionary order would
+    // give the same graph different ids/kernels per build (cache misses).
+    for nodeId in nodes.keys.sorted() {
+      guard let node = nodes[nodeId] else { continue }
       if case .historyRead(let cellId) = node.op, relevantHistoryCells.contains(cellId),
         let gradNodeId = grads[nodeId]
       {
@@ -778,9 +781,16 @@ extension LazyOp {
           result = try! g.sum(result, axis: axis)
         }
       }
-      // sumAxis removes dimensions, but we need to keep them as size-1
-      // Reshape back to original input shape
-      result = g.n(.reshape(inputShape), [result])
+      // sumAxis removes dimensions, but we need to keep them as size-1.
+      // Reducing every axis of a rank-1 broadcast ([1] -> [B]) yields a SCALAR
+      // `.sum` node; reshape is a tensor view and silently mis-reads a scalar
+      // (wrong gradients, sumAxis emission failures inside recurrences), so a
+      // scalar is lifted with `.expand` (scalar -> tensor broadcast) instead.
+      if case .tensor = g.nodes[result]?.shape {
+        result = g.n(.reshape(inputShape), [result])
+      } else {
+        result = g.n(.expand(inputShape), [result])
+      }
       return [result]
 
     case .repeatView(_):
@@ -1647,6 +1657,13 @@ extension LazyOp {
     }
 
     var result = grad
+
+    // A single-element target ([1], [1,1], ...) is a full reduction: sumAxis on
+    // the last remaining axis would produce a rank-0 tensor the emitters
+    // reject, so sum to a scalar and broadcast it back to the target shape.
+    if targetShape.reduce(1, *) == 1 && gradShape.reduce(1, *) > 1 {
+      return g.n(.expand(targetShape), [g.n(.sum, [grad])])
+    }
 
     // Find axes where target has size 1 but grad has size > 1
     // We need to sum along these axes, going from highest to lowest

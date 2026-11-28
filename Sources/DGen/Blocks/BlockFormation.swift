@@ -569,12 +569,24 @@ public func bpttRecurrenceClosure(
   }
 
   // Ancestor closure over seeds + descendants, stopping at boundary nodes.
+  //
+  // A per-frame `sumAxis` is a boundary for the descendant walk (a param-grad
+  // reduction hanging off the carry is not recurrence), but NOT for the
+  // ancestor walk: anything a carry write depends on is recurrence by
+  // definition. A matmul inside the recurrence (audio-rate RNN,
+  // h[t] = f(h[t-1] @ W)) puts `sumAxis(grad_z * W)` between the carry read
+  // and the carry write; cutting there scattered the reverse recurrence across
+  // forward-ordered blocks and silently truncated BPTT.
+  func isAncestorBoundary(_ id: NodeID) -> Bool {
+    if case .sumAxis = g.nodes[id]?.op { return false }
+    return isBoundary(id)
+  }
   var stack = seeds + Array(descendants)
   var closure = Set<NodeID>()
   while let id = stack.popLast() {
     guard closure.insert(id).inserted else { continue }
     guard let node = g.nodes[id] else { continue }
-    for dep in valueDeps(node) where dep > lastForwardId && !isBoundary(dep) {
+    for dep in valueDeps(node) where dep > lastForwardId && !isAncestorBoundary(dep) {
       stack.append(dep)
     }
   }

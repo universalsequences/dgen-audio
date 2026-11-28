@@ -290,7 +290,7 @@ public class MetalRenderer: Renderer, UOpEmitter {
           }
         case .store, .delay1, .noise, .memoryAccumulate, .simdgroupStore,
           .setFrameIndex, .beginLoop, .beginReverseLoop,
-          .threadgroupWrite, .threadgroupBarrier:
+          .threadgroupWrite, .threadgroupBarrier, .threadgroupDeviceBarrier:
           eligible = false
         case .loadTape(let source, _):
           if case .variable(let sourceId, _) = source {
@@ -872,6 +872,20 @@ public class MetalRenderer: Renderer, UOpEmitter {
         scheduleItem.ops.append(beginRange)
         hasFrameLoop = false
 
+      case .cooperative(let threads, let groups, let ownFrameLoop):
+        let n = threads * groups
+        // One threadgroup of N threads; regions stride by thread index and
+        // barrier between each other. The frame loop is shared by all threads.
+        let beginRange = UOp(
+          op: .beginRange(.constant(0, 0), .constant(0, Float(n))), value: .empty)
+        scheduleItem.ops.append(beginRange)
+        if ownFrameLoop {
+          hasFrameLoop = false
+        } else {
+          scheduleItem.ops.append(UOp(op: .beginLoop(frameCountUOp, 1), value: .empty))
+          hasFrameLoop = true
+        }
+
       case .staticThreads(let n):
         // Static blocks: dispatch N threads with no frame loop.
         let beginRange = UOp(
@@ -1044,10 +1058,18 @@ public class MetalRenderer: Renderer, UOpEmitter {
       }
     } else {
       parameters.append("    uint id [[thread_position_in_grid]]")
+      if case .cooperative = scheduleItem.dispatchMode {
+        parameters.append("    uint tid_in_tg [[thread_index_in_threadgroup]]")
+      }
     }
 
     if isGemmKernel {
       kernels += "#include <metal_simdgroup_matrix>\n"
+    }
+    if case .cooperative(let n, _, _) = scheduleItem.dispatchMode {
+      // Barriers sync only within a threadgroup: make the compiler guarantee the
+      // pipeline admits the whole cooperative group.
+      kernels += "[[max_total_threads_per_threadgroup(\(n))]]\n"
     }
     kernels += "kernel void \(name)(\n"
     kernels += parameters.joined(separator: ",\n")
@@ -1710,6 +1732,8 @@ public class MetalRenderer: Renderer, UOpEmitter {
       return "scratch_\(scratchId)[\(cast)\(g(offset))] = \(g(value));"
     case .threadgroupBarrier:
       return "threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
+    case .threadgroupDeviceBarrier:
+      return "threadgroup_barrier(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup);"
 
     default:
       return "/* \(uop.prettyDescription()) */"
