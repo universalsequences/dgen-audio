@@ -219,6 +219,11 @@ dgenlisp train-effect --patch fx.lisp --input dry.wav --target wet.wav \
   `--warm` samples of each snippet so state can settle.
 - Every `--holdout-every`-th one-second block is held out; held-out ESR is
   printed every `--eval-every` steps and the best weights are kept.
+- `--init-gain NAME` sets the learnable log output gain NAME (used as
+  `(* (exp (learn NAME 0)) y)`) to the least-squares gain before training,
+  for a capture whose output level is unknown (the polarity is reported).
+- A step whose loss is not finite (a model driven far outside its working
+  range) is skipped instead of poisoning the weights.
 - `--cond knob.wav` supplies a conditioning signal, sample-aligned with the
   input and read as `(in 2)`: e.g. the setting of a drive knob, with renders at
   several settings concatenated, so one patch learns how the device responds

@@ -21,6 +21,9 @@ enum TrainEffectCommand {
     var target = ""
     /// Optional conditioning signal (a knob setting per sample), read as `(in 2)`.
     var cond = ""
+    /// A learnable log output gain, (* (exp (learn NAME ..)) y), set in closed form
+    /// (least squares) before training.
+    var initGain = ""
     var frames = 4096
     var warm = 1024
     var batch = 16
@@ -33,7 +36,7 @@ enum TrainEffectCommand {
 
   static let usage = """
     usage: dgenlisp train-effect --patch fx.lisp --input in.wav --target out.wav
-             [--cond knob.wav] [--frames 4096] [--warm 1024] [--batch 16] [--steps 2000] [--lr 0.003]
+             [--cond knob.wav] [--init-gain NAME] [--frames 4096] [--warm 1024] [--batch 16] [--steps 2000] [--lr 0.003]
              [--stream K] [--eval-every 100] [--holdout-every 5]
     """
 
@@ -56,6 +59,7 @@ enum TrainEffectCommand {
       case "--input": o.input = next()
       case "--target": o.target = next()
       case "--cond": o.cond = next()
+      case "--init-gain": o.initGain = next()
       case "--frames": o.frames = int(64)
       case "--warm": o.warm = int(0)
       case "--batch": o.batch = int(1)
@@ -160,20 +164,8 @@ enum TrainEffectCommand {
       for (b, s) in st.enumerated() { for k in 0..<T where s + k < n { d[k * st.count + b] = src[s + k] } }
       return Tensor(d).reshape([T, st.count])
     }
-    /// ESR loss for lanes starting at `st`. `masked` skips warm-up frames and,
-    /// for training, held-out samples (streams may run through them).
-    func loss(_ st: [Int], carried: Bool, training: Bool) throws -> (loss: Signal, energy: Float) {
-      var w = [Float](repeating: 0, count: T * st.count)
-      var energy: Float = 0
-      for (b, s) in st.enumerated() {
-        for k in (carried ? 0 : warm)..<T where s + k < n {
-          if training && held(s + k) { continue }
-          w[k * st.count + b] = 1
-          energy += t[s + k] * t[s + k]
-        }
-      }
-      let scale = 1 / max(energy, 1e-9).squareRoot()
-      let ph = playhead()
+    /// The patch's output for lanes starting at `st`.
+    func model(_ st: [Int], _ ph: Signal) throws -> SignalTensor {
       let ctx = DatasetContext(
         rows: st.count, frames: T, sampleRate: sr, rowMode: .decode,
         learnable: { name, shape, fileData, initKind in
@@ -189,9 +181,45 @@ enum TrainEffectCommand {
       guard let y = (ev.tensorOutputs.first { $0.channel == 0 } ?? ev.tensorOutputs.first)?.signal,
         y.shape == [st.count]
       else { throw TrainProtocolError("the patch must output one per-lane signal: (out y 1) where y follows (in 1)") }
+      return y
+    }
+
+    /// ESR loss for lanes starting at `st`. `masked` skips warm-up frames and,
+    /// for training, held-out samples (streams may run through them).
+    func loss(_ st: [Int], carried: Bool, training: Bool) throws -> (loss: Signal, energy: Float) {
+      var w = [Float](repeating: 0, count: T * st.count)
+      var energy: Float = 0
+      for (b, s) in st.enumerated() {
+        for k in (carried ? 0 : warm)..<T where s + k < n {
+          if training && held(s + k) { continue }
+          w[k * st.count + b] = 1
+          energy += t[s + k] * t[s + k]
+        }
+      }
+      let scale = 1 / max(energy, 1e-9).squareRoot()
+      let ph = playhead()
+      let y = try model(st, ph)
       let mask = Tensor(w.map { $0 * scale }).reshape([T, st.count]).sampleRow(ph)
       let d = (y - table(t, st).sampleRow(ph)) * mask
       return ((d * d).sum(), energy)
+    }
+
+    /// Least-squares output gain <y, t> / <y, y> over training lanes (after warm-up).
+    func gainEstimate() throws -> Float {
+      graph.resetRecurrentState()
+      defer { graph.resetRecurrentState() }
+      graph.clearComputationGraph()
+      let st = Array(trainStarts.prefix(B))
+      let y = try model(st, playhead()).realize(frames: T)
+      var yt: Double = 0, yy: Double = 0
+      for (b, s) in st.enumerated() {
+        for k in warm..<T where s + k < n && k * st.count + b < y.count {
+          let v = Double(y[k * st.count + b])
+          guard v.isFinite else { continue }
+          yt += v * Double(t[s + k]); yy += v * v
+        }
+      }
+      return yy > 0 ? Float(yt / yy) : 1
     }
 
     func validate() throws -> Float {
@@ -228,9 +256,20 @@ enum TrainEffectCommand {
     // One Adam per `@lr` scale (e.g. a slow FIR beside a fast LSTM).
     var optimizers: [(scale: Float, adam: Adam)] = []
     var best = Float.infinity
+    var skipped = 0
     var streamPos: [Int] = []
     var inStream = 0  // position within the current stream (0 starts a new one)
     let t0 = Date()
+    if !o.initGain.isEmpty {
+      let g = try gainEstimate()
+      guard let leaf = store.leaves[o.initGain], let current = leaf.getData()?.first else {
+        throw TrainProtocolError("--init-gain \(o.initGain): no such learnable")
+      }
+      if g.isFinite, g != 0 {
+        leaf.updateDataLazily([current + log(abs(g))])
+        print(String(format: "initial output gain x%.4g%@", abs(g), g < 0 ? " (the target has the opposite polarity)" : ""))
+      }
+    }
     let initial = try validate()
     for info in learnables where info.file == nil {
       FileHandle.standardError.write(Data("train-effect: warning: learnable \(info.name) has no @file; its trained values will not be saved\n".utf8))
@@ -258,9 +297,14 @@ enum TrainEffectCommand {
         }
       }
       let decay = Float(pow(0.1, Double(step) / Double(max(o.steps, 1))))
+      // A non-finite loss (a model driven far outside its working range, e.g. a
+      // circuit candidate at a wrong input level) must not poison the weights:
+      // skip that step's update.
+      let finite = l.isFinite
+      if !finite { skipped += 1 }
       for (scale, adam) in optimizers {
         adam.lr = o.lr * scale * decay
-        adam.step()
+        if finite { adam.step() }
         adam.zeroGrad()
       }
       streamPos = streamPos.map { $0 + T }
@@ -274,6 +318,9 @@ enum TrainEffectCommand {
         }
         print(String(format: "step %d train %.4f held-out %.4f best %.4f  %.1fs", step + 1, l, v, best, Date().timeIntervalSince(t0)))
       }
+    }
+    if skipped > 0 {
+      print("warning: skipped \(skipped) step(s) whose loss was not finite")
     }
     if best.isFinite {
       print("saved best weights (held-out ESR \(String(format: "%.4f", best))) to \(learnables.compactMap(\.file).joined(separator: ", "))")

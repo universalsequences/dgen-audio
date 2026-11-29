@@ -188,6 +188,34 @@ final class EffectTrainerTests: DGenTestCase {
     for (a, b) in zip(learned, truth) { XCTAssertEqual(a, b, accuracy: 0.03) }
   }
 
+  /// --init-gain sets a learnable log output gain to the least-squares gain before
+  /// training (a capture whose output level is unknown by orders of magnitude).
+  func testInitGainSetsLeastSquaresOutputGain() throws {
+    let sr = 8000, n = sr * 10
+    var rng = LCG(state: 9)
+    let x = (0..<n).map { _ in rng.uniform(-0.5, 0.5) }
+    let y = x.map { -0.037 * tanh(3 * $0) }  // also the opposite polarity
+    try MiniWav.write(url: dir.appendingPathComponent("in.wav"), samples: x, sampleRate: sr)
+    try MiniWav.write(url: dir.appendingPathComponent("out.wav"), samples: y, sampleRate: sr)
+    try "(out (* (exp (learn \"g\" 0)) (tanh (* 3 (in 1)))) 1)"
+      .write(to: dir.appendingPathComponent("fx.lisp"), atomically: true, encoding: .utf8)
+    var o = TrainEffectCommand.Options()
+    o.patch = dir.appendingPathComponent("fx.lisp").path
+    o.input = dir.appendingPathComponent("in.wav").path
+    o.target = dir.appendingPathComponent("out.wav").path
+    o.frames = 512
+    o.warm = 16
+    o.batch = 8
+    o.steps = 1
+    o.lr = 1e-9
+    o.evalEvery = 1
+    o.initGain = "g"
+    _ = try TrainEffectCommand.train(o)
+    let json = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("g.json"))) as! [String: Any]
+    let g = (json["data"] as! [NSNumber])[0].floatValue
+    XCTAssertEqual(exp(g), 0.037, accuracy: 0.002)  // magnitude; the sign is reported, not learned
+  }
+
   /// train-effect recovers the component values of a small stateful circuit:
   /// a one-pole high-pass (per-lane `make-history`), a drive set by a
   /// conditioning input (`--cond` read as `(in 2)`), and a biased tanh, all
