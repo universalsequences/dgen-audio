@@ -68,6 +68,18 @@ func detectShapeTransitions(block: Block, g: Graph) -> [(nodeIndex: Int, shape: 
       if case .constant = node.op, node.inputs.isEmpty, let shape = currentShape, shape != [1] {
         continue
       }
+      // A scalar `.seq` forwarding a literal constant (e.g. BPTT carry-read/write
+      // ordering edges `seq(grad, 0.0)`) emits zero ops — only an alias to the
+      // constant — so it must not split an enclosing tensor region and force
+      // cross-region memory spills + register-cache clears.
+      if case .seq = node.op,
+        let lastId = node.inputs.last,
+        let lastNode = g.nodes[lastId],
+        case .constant = lastNode.op, lastNode.inputs.isEmpty,
+        let shape = currentShape, shape != [1]
+      {
+        continue
+      }
       // Scalar execution rate is independent of whether this node directly
       // consumes a tensor. In particular, feedback state must advance once per
       // frame, never once per element of a neighboring tensor region. Record

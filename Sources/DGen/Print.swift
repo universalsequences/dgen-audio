@@ -19,6 +19,8 @@ extension UOp {
         switch op {
         case let .blockGateTest(value, varying):
             opStr = "blockGateTest(\(value), frameVarying: \(varying))"
+        case let .circuitNewton(spec, ins, _):
+            opStr = "circuitNewton(P=\(spec.distinctPorts), R=\(spec.rawPorts), iters=\(spec.iterations), ins=\(ins.count))"
         case let .frameGateTest(value):
             opStr = "frameGateTest(\(value))"
         case let .add(a, b):

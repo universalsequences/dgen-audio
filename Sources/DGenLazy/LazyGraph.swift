@@ -148,18 +148,66 @@ public class LazyGraph {
   /// and constants (the fingerprint) but different wiring get different hashes.
   internal func structuralHash() -> UInt64 {
     var h: UInt64 = 14695981039346656037
-    func mix(_ x: UInt64) { h ^= x; h &*= 1099511628211 }
+    @inline(__always) func mix(_ x: UInt64) { h ^= x; h &*= 1099511628211 }
+    @inline(__always) func mixInt(_ x: Int) { mix(UInt64(bitPattern: Int64(x))) }
     for id in graph.nodes.keys.sorted() {
       let node = graph.nodes[id]!
-      mix(UInt64(bitPattern: Int64(id)))
-      for b in String(describing: node.op).utf8 { mix(UInt64(b)) }
-      for i in node.inputs { mix(UInt64(bitPattern: Int64(i))) }
+      mixInt(id)
+      if let tag = Self.shareableTag(node.op) {
+        mix(1)
+        mix(tag)
+      } else {
+        switch node.op {
+        case .seq:
+          mix(2); mix(1)
+        case .historyRead(let cell):
+          mix(2); mix(2); mixInt(cell)
+        case .historyWrite(let cell):
+          mix(2); mix(3); mixInt(cell)
+        case .memoryRead(let cell):
+          mix(2); mix(4); mixInt(cell)
+        case .memoryWrite(let cell):
+          mix(2); mix(5); mixInt(cell)
+        case .memoryAccumulate(let cell):
+          mix(2); mix(6); mixInt(cell)
+        case .tensorAccumulate(let cell):
+          mix(2); mix(7); mixInt(cell)
+        case .tensorRef(let tid):
+          mix(2); mix(8); mixInt(tid)
+        case .param(let cell):
+          mix(2); mix(9); mixInt(cell)
+        case .input(let ch):
+          mix(2); mix(10); mixInt(ch)
+        case .output(let ch):
+          mix(2); mix(11); mixInt(ch)
+        case .sum:
+          mix(2); mix(12)
+        case .sumAxis(let axis):
+          mix(2); mix(13); mixInt(axis)
+        case .reshape(let shape):
+          mix(2); mix(14); for s in shape { mixInt(s) }; mix(0xFD)
+        case .expandView(let shape):
+          mix(2); mix(15); for s in shape { mixInt(s) }; mix(0xFD)
+        case .circuitNewtonPort(let p):
+          mix(2); mix(16); mixInt(p)
+        case .historyReadWrite(let cell):
+          mix(2); mix(17); mixInt(cell)
+        case .selectRow:
+          mix(2); mix(18)
+        case .phasor(let cell):
+          mix(2); mix(19); mixInt(cell)
+        default:
+          mix(3)
+          for b in String(describing: node.op).utf8 { mix(UInt64(b)) }
+        }
+      }
+      for i in node.inputs { mixInt(i) }
       mix(0xFF)
-      for i in node.temporalDependencies { mix(UInt64(bitPattern: Int64(i))) }
+      for i in node.temporalDependencies { mixInt(i) }
       mix(0xFE)
     }
     // the nodes a realize() reads back (their tensors are materialized)
-    for id in graph.materializeNodes.sorted() { mix(UInt64(bitPattern: Int64(id))) }
+    for id in graph.materializeNodes.sorted() { mixInt(id) }
     return h
   }
 
@@ -195,19 +243,51 @@ public class LazyGraph {
   /// Pure nodes created so far, by op and inputs (hash-consing).
   private var pureNodes: [PureNodeKey: NodeID] = [:]
   private struct PureNodeKey: Hashable {
-    let op: String
+    let tag: UInt64
     let inputs: [NodeID]
   }
 
-  /// Ops a node can share: no side effects, no state cell, value fixed by op and inputs.
-  private static func isShareable(_ op: LazyOp) -> Bool {
+  /// Fast integer tag for shareable pure ops: no side effects, no state cell,
+  /// value fixed by op and inputs. Avoids `String(describing:)` reflection.
+  private static func shareableTag(_ op: LazyOp) -> UInt64? {
     switch op {
-    case .add, .sub, .div, .mul, .abs, .sign, .sin, .cos, .tan, .atan, .tanh, .exp, .log,
-      .log10, .sqrt, .atan2, .gt, .gte, .lte, .lt, .eq, .gswitch, .mix, .pow, .floor, .ceil,
-      .round, .mod, .min, .max, .and, .or, .xor, .neg, .detach, .constant:
-      return true
-    default:
-      return false
+    case .add: return 1
+    case .sub: return 2
+    case .div: return 3
+    case .mul: return 4
+    case .abs: return 5
+    case .sign: return 6
+    case .sin: return 7
+    case .cos: return 8
+    case .tan: return 9
+    case .atan: return 10
+    case .tanh: return 11
+    case .exp: return 12
+    case .log: return 13
+    case .log10: return 14
+    case .sqrt: return 15
+    case .atan2: return 16
+    case .gt: return 17
+    case .gte: return 18
+    case .lte: return 19
+    case .lt: return 20
+    case .eq: return 21
+    case .gswitch: return 22
+    case .mix: return 23
+    case .pow: return 24
+    case .floor: return 25
+    case .ceil: return 26
+    case .round: return 27
+    case .mod: return 28
+    case .min: return 29
+    case .max: return 30
+    case .and: return 31
+    case .or: return 32
+    case .xor: return 33
+    case .neg: return 34
+    case .detach: return 35
+    case .constant(let v): return (36 << 32) | UInt64(v.bitPattern)
+    default: return nil
     }
   }
 
@@ -217,10 +297,10 @@ public class LazyGraph {
   /// subgraphs, and the backward pass and every kernel duplicate them again.
   internal func node(_ op: LazyOp, _ inputs: [NodeID] = []) -> NodeID {
     markDirty()
-    guard Self.isShareable(op) else { return graph.n(op, inputs) }
-    let key = PureNodeKey(op: String(describing: op), inputs: inputs)
+    guard let tag = Self.shareableTag(op) else { return graph.n(op, inputs) }
+    let key = PureNodeKey(tag: tag, inputs: inputs)
     if let id = pureNodes[key], let existing = graph.nodes[id], existing.inputs == inputs,
-      String(describing: existing.op) == key.op
+      Self.shareableTag(existing.op) == tag
     {
       return id
     }

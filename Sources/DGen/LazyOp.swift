@@ -279,6 +279,10 @@ public enum LazyOp {
     gradWriteCell: CellID, rowIdxCell: CellID, gradCell: CellID, numRows: Int, numCols: Int,
     maxFrameCount: Int)
   case selector  // selector(mode, options[])
+  /// Converging inline Newton solver over a circuit's nonlinear device ports (detached).
+  case circuitNewton(CircuitNewtonSpec)
+  /// Reads port `k` (1..<P) produced by the immediately preceding `.circuitNewton`.
+  case circuitNewtonPort(Int)
   /// Host-routed modulation destination. Inputs are:
   /// [baseParam].
   /// Scalar parameter cells are loaded as lane-uniform values so the same op is

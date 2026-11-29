@@ -60,3 +60,38 @@ public func implicitSolve(
   }
   return y - f(y) / dfdy(y).detach()
 }
+
+extension LazyGraph {
+  /// Creates a constant node in this graph and returns its NodeID.
+  public func constantNode(_ value: Float) -> NodeID {
+    node(.constant(value), [])
+  }
+
+  /// Creates an inline converging circuit Newton solver (detached) returning one
+  /// `SignalTensor` per distinct port (batched mode).
+  public func circuitNewtonBatched(
+    spec: CircuitNewtonSpec, inputs: [NodeID], shape: Shape
+  ) -> [SignalTensor] {
+    let newtonId = node(.circuitNewton(spec), inputs)
+    var out: [SignalTensor] = [SignalTensor(nodeId: newtonId, graph: self, shape: shape)]
+    for p in 1..<spec.distinctPorts {
+      let portId = node(.circuitNewtonPort(p), [newtonId])
+      out.append(SignalTensor(nodeId: portId, graph: self, shape: shape))
+    }
+    return out
+  }
+
+  /// Creates an inline converging circuit Newton solver (detached) returning one
+  /// scalar `Signal` per distinct port (mono mode).
+  public func circuitNewtonScalar(
+    spec: CircuitNewtonSpec, inputs: [NodeID]
+  ) -> [Signal] {
+    let newtonId = node(.circuitNewton(spec), inputs)
+    var out: [Signal] = [Signal(nodeId: newtonId, graph: self)]
+    for p in 1..<spec.distinctPorts {
+      let portId = node(.circuitNewtonPort(p), [newtonId])
+      out.append(Signal(nodeId: portId, graph: self))
+    }
+    return out
+  }
+}

@@ -78,6 +78,10 @@ extension Graph {
       }
     }
 
+    // Record first backward node ID so unreachable pure backward nodes (e.g.
+    // gradients created for constant or non-target inputs) can be pruned below.
+    let firstBackwardNodeId = next
+
     // Seed: gradient of loss w.r.t. itself = 1.0
     grads[loss] = n(.constant(1.0), [])
 
@@ -101,7 +105,7 @@ extension Graph {
     }
 
     // Walk in reverse topological order
-    let (reverseOrder, relevantHistoryCells, cutTargets) = reverseTopologicalOrder(
+    let (reverseOrder, relevantHistoryCells, cutTargets, onTargetPath) = reverseTopologicalOrder(
       from: [loss] + historyWriteRoots, targets: targets)
     for nodeId in reverseOrder {
       guard let upstreamGrad = grads[nodeId],
@@ -120,10 +124,12 @@ extension Graph {
       }
       let inputGrads = node.op.backward(graph: self, node: node, gradOutput: sequencedGrad)
 
-      // Accumulate gradients (as graph nodes, not values!)
+      // Accumulate gradients (as graph nodes, not values!) only for inputs that
+      // can reach a target or relevant history cell.
       for (inputId, grad) in zip(node.inputs, inputGrads) {
         guard let grad = grad else { continue }
         if frequencySinks.contains(inputId) { continue }
+        if onTargetPath[inputId] != true { continue }
 
         if let existing = grads[inputId] {
           grads[inputId] = n(.add, [existing, grad])
@@ -160,7 +166,51 @@ extension Graph {
       }
     }
 
+    // Prune pure backward nodes that cannot reach any target gradient or side effect
+    // (e.g., `mul`/`sum` gradients created by `op.backward` for constant inputs).
+    // Without this, dead tensor-shaped backward nodes survive DCE and force forward
+    // and BPTT kernels to materialize hundreds of unused frame-aware arrays to memory.
+    pruneDeadBackwardNodes(since: firstBackwardNodeId, targets: targets, grads: grads)
+
     return grads
+  }
+
+  private static func isPureBackwardOp(_ op: LazyOp) -> Bool {
+    if DeadCodeEliminationPass.isPure(op) { return true }
+    switch op {
+    case .sum, .sumAxis, .maxAxis, .meanAxis,
+      .expand, .expandAxis, .expandView, .reshape, .transpose, .shrink, .pad,
+      .repeatView, .asStrided, .seq:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private func pruneDeadBackwardNodes(
+    since firstBackwardNodeId: NodeID, targets: Set<NodeID>, grads: [NodeID: NodeID]
+  ) {
+    var roots: [NodeID] = []
+    for target in targets {
+      if let g = grads[target] { roots.append(g) }
+    }
+    roots.append(contentsOf: gradientSideEffects)
+    for (id, node) in nodes where id >= firstBackwardNodeId {
+      if nodeToTensor[id] != nil || !Self.isPureBackwardOp(node.op) {
+        roots.append(id)
+      }
+    }
+    var live = Set<NodeID>()
+    var stack = roots
+    while let id = stack.popLast() {
+      guard id >= firstBackwardNodeId, live.insert(id).inserted, let node = nodes[id] else {
+        continue
+      }
+      stack.append(contentsOf: node.allDependencies)
+    }
+    for id in Array(nodes.keys) where id >= firstBackwardNodeId && !live.contains(id) {
+      nodes.removeValue(forKey: id)
+    }
   }
 
   /// Add a side-effect node that should execute during gradient computation
@@ -185,7 +235,8 @@ extension Graph {
   /// `cutTargets` are reached targets that no gradient can reach: every route from the roots
   /// crosses a zero-derivative input (e.g. a param read only through `floor` or a comparison).
   private func reverseTopologicalOrder(from roots: [NodeID], targets: Set<NodeID>)
-    -> (order: [NodeID], relevantHistoryCells: Set<CellID>, cutTargets: Set<NodeID>)
+    -> (order: [NodeID], relevantHistoryCells: Set<CellID>, cutTargets: Set<NodeID>,
+        onTargetPath: [NodeID: Bool])
   {
     let topo = topologicalOrder(from: roots)
     var relevantCells = Set<CellID>()
@@ -226,7 +277,7 @@ extension Graph {
     let cutTargets = targets.filter { onTargetPath[$0] != nil && !live.contains($0) }
     var order = topo.filter { onTargetPath[$0] == true }
     order.reverse()
-    return (order, relevantCells, cutTargets)
+    return (order, relevantCells, cutTargets, onTargetPath)
   }
 
   /// Standard topological sort from one or more root nodes.
@@ -332,7 +383,8 @@ extension LazyOp {
   /// when a backward rule changes.
   func hasZeroDerivative(input i: Int) -> Bool {
     switch self {
-    case .gt, .gte, .lt, .lte, .eq, .and, .or, .xor, .sign, .floor, .ceil, .round, .detach:
+    case .gt, .gte, .lt, .lte, .eq, .and, .or, .xor, .sign, .floor, .ceil, .round, .detach,
+      .circuitNewton, .circuitNewtonPort:
       return true
     case .gswitch, .selector:
       return i == 0
@@ -496,6 +548,8 @@ extension LazyOp {
     case .detach:
       // Stop-gradient (e.g. implicit-function-theorem tricks around a solve).
       return [nil]
+    case .circuitNewton, .circuitNewtonPort:
+      return Array(repeating: nil, count: node.inputs.count)
 
     case .abs:
       // d(|x|)/dx = sign(x) * grad

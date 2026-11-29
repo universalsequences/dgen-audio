@@ -125,11 +125,16 @@ public func promoteFrameIndependentSumBlocks(_ blocks: inout [Block], graph: Gra
 
   for index in blocks.indices where blocks[index].frameOrder == .sequential {
     let nodeIds = blocks[index].nodes
-    guard let firstId = nodeIds.first,
-      let first = graph.nodes[firstId],
-      case .sum = first.op,
+    guard !nodeIds.isEmpty,
       nodeIds.allSatisfy({ id in graph.nodes[id].map { isPureScalarMath($0.op) } ?? false })
     else { continue }
+    let hasSum = nodeIds.contains {
+      if case .sum = graph.nodes[$0]?.op { return true }
+      return false
+    }
+    let isPureGradientScalar =
+      graph.lastForwardNodeId.map { lastFwd in nodeIds.allSatisfy { $0 > lastFwd } } ?? false
+    guard hasSum || isPureGradientScalar else { continue }
 
     blocks[index].frameOrder = .parallel
   }
@@ -408,12 +413,22 @@ public func splitReduceBlocks(g: Graph, blocks: [Block]) -> [Block] {
   var splitBlocks: [Block] = []
 
   for block in blocks {
+    let blockNodeSet: Set<NodeID>? =
+      (block.frameOrder == .parallel && block.shape == nil && block.temporality == .frameBased)
+      ? Set(block.nodes) : nil
     let reductionOpIndex = block.nodes.firstIndex { nodeId in
       guard let node = g.nodes[nodeId] else { return false }
       if block.frameOrder == .sequential {
         // Scalar frame-loop blocks must stay intact for feedback/stateful ops,
         // except global reductions which must run once outside the frame loop.
         return isGlobalReductionOp(node.op)
+      }
+      // In a scalar perFrame parallel block (1 thread per frame, no thread scaling),
+      // a tensor->scalar `.sum` whose input tensor was already materialized in an
+      // earlier block loops strictly within thread `id` and needs no kernel split.
+      if let blockNodeSet, case .sum = node.op, g.nodeHopRate[nodeId] == nil,
+         let inId = node.inputs.first, !blockNodeSet.contains(inId) {
+        return false
       }
       return isReductionOp(node.op)
     }

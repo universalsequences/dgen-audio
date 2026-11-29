@@ -167,6 +167,8 @@ public enum Op {
   case threadgroupWrite(scratchId: Int, Lazy, Lazy)   // scratch_N[offset] = value
   case threadgroupBarrier  // threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   case threadgroupDeviceBarrier  // threadgroup_barrier(mem_device | mem_threadgroup) — cooperative regions
+  /// Inline converging circuit Newton solver: (spec, input values, extra output VarIDs for ports 1..<P).
+  case circuitNewton(CircuitNewtonSpec, [Lazy], [VarID])
 
   public var isDefineGlobal: Bool {
     if case .defineGlobal = self { return true }
@@ -247,6 +249,8 @@ public enum Op {
     case .eventLatch(let c, let v, let k): return .eventLatch(c, r(v), r(k))
     case .gswitch(let c, let a, let b): return .gswitch(r(c), r(a), r(b))
     case .selector(let m, let opts): return .selector(r(m), opts.map { r($0) })
+    case .circuitNewton(let spec, let ins, let extraVars):
+      return .circuitNewton(spec, ins.map { r($0) }, extraVars)
     case .beginForLoop(let v, let c): return .beginForLoop(r(v), r(c))
     case .beginLoop(let i, let s): return .beginLoop(r(i), s)
     case .beginReverseLoop(let i): return .beginReverseLoop(r(i))

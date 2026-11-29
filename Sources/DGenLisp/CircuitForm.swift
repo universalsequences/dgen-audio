@@ -79,10 +79,31 @@ struct NumericAlgebra: CircuitAlgebra {
 struct GraphAlgebra: CircuitAlgebra {
   let ev: LispEvaluator
   func c(_ x: Double) -> EvalResult { .float(Float(x)) }
-  func add(_ a: EvalResult, _ b: EvalResult) throws -> EvalResult { try ev.applyBinaryOp(a, b, op: "+") }
-  func sub(_ a: EvalResult, _ b: EvalResult) throws -> EvalResult { try ev.applyBinaryOp(a, b, op: "-") }
-  func mul(_ a: EvalResult, _ b: EvalResult) throws -> EvalResult { try ev.applyBinaryOp(a, b, op: "*") }
-  func div(_ a: EvalResult, _ b: EvalResult) throws -> EvalResult { try ev.applyBinaryOp(a, b, op: "/") }
+  func add(_ a: EvalResult, _ b: EvalResult) throws -> EvalResult {
+    if case .float(let x) = a, x == 0 { return b }
+    if case .float(let y) = b, y == 0 { return a }
+    return try ev.applyBinaryOp(a, b, op: "+")
+  }
+  func sub(_ a: EvalResult, _ b: EvalResult) throws -> EvalResult {
+    if case .float(let y) = b, y == 0 { return a }
+    return try ev.applyBinaryOp(a, b, op: "-")
+  }
+  func mul(_ a: EvalResult, _ b: EvalResult) throws -> EvalResult {
+    if case .float(let x) = a {
+      if x == 0 { return .float(0) }
+      if x == 1 { return b }
+    }
+    if case .float(let y) = b {
+      if y == 0 { return .float(0) }
+      if y == 1 { return a }
+    }
+    return try ev.applyBinaryOp(a, b, op: "*")
+  }
+  func div(_ a: EvalResult, _ b: EvalResult) throws -> EvalResult {
+    if case .float(let x) = a, x == 0 { return .float(0) }
+    if case .float(let y) = b, y == 1 { return a }
+    return try ev.applyBinaryOp(a, b, op: "/")
+  }
   func exp(_ a: EvalResult) throws -> EvalResult { try ev.applyUnaryMath(a, fn: "exp") }
   func log(_ a: EvalResult) throws -> EvalResult { try ev.applyUnaryMath(a, fn: "log") }
   func abs(_ a: EvalResult) throws -> EvalResult { try ev.applyUnaryMath(a, fn: "abs") }
@@ -461,7 +482,7 @@ struct CircuitEquations<A: CircuitAlgebra> {
 
   /// Residual R(u) = p - K f(u) - u and (optionally) its Jacobian -K f'(u) - I,
   /// with f the raw device currents (also returned).
-  func residual(_ net: Network, _ u: [A.V], jacobian: Bool) throws -> (r: [A.V], j: [[A.V?]], f: [A.V]) {
+  func residual(_ net: Network, _ u: [A.V], jacobian: Bool, computeResidual: Bool = true) throws -> (r: [A.V], j: [[A.V?]], f: [A.V]) {
     let (f, df) = try currents(net.ports, rawVoltages(net, u), jacobian: jacobian)
     let n = u.count, raw = net.ports.count
     // df/du (raw x distinct): d f_r / d u_j = sum_r' df[r][r'] sign_r' [k(r') == j]
@@ -478,9 +499,11 @@ struct CircuitEquations<A: CircuitAlgebra> {
     var res: [A.V] = []
     var j: [[A.V?]] = Array(repeating: Array(repeating: nil, count: n), count: n)
     for row in 0..<n {
-      var acc = try alg.sub(net.p[row], u[row])
-      for c in 0..<raw { acc = try alg.sub(acc, alg.mul(net.k[row][c], f[c])) }
-      res.append(acc)
+      if computeResidual {
+        var acc = try alg.sub(net.p[row], u[row])
+        for c in 0..<raw { acc = try alg.sub(acc, alg.mul(net.k[row][c], f[c])) }
+        res.append(acc)
+      }
       if jacobian {
         j[row][row] = alg.c(-1)
         for c in 0..<n {
@@ -494,9 +517,12 @@ struct CircuitEquations<A: CircuitAlgebra> {
   }
 
   /// Node voltages for raw port currents f: v = V0 - Vf f.
-  func nodeVoltages(_ net: Network, _ f: [A.V]) throws -> [Int: A.V] {
+  /// When `only` is given, computes only those unknown node indices so unused
+  /// nodes do not materialize dead tensor ops in the graph.
+  func nodeVoltages(_ net: Network, _ f: [A.V], only: Set<Int>? = nil) throws -> [Int: A.V] {
     var x: [Int: A.V] = [:]
     for i in 0..<index.count {
+      if let only, !only.contains(i) { continue }
       var acc = net.v0[i]
       for k in f.indices { acc = try alg.sub(acc, alg.mul(net.vf[k][i], f[k])) }
       x[i] = acc
@@ -614,7 +640,7 @@ extension LispEvaluator {
       if let v = numericValue(ast) { numbers?[key] = v } else { numbers = nil }
     }
     for p in net.parts {
-      for (k, ast) in p.values { try value("\(p.name).\(k)", ast) }
+      for (k, ast) in p.values.sorted(by: { $0.key < $1.key }) { try value("\(p.name).\(k)", ast) }
     }
     for s in net.supplies { try value("supply.\(s.node)", s.value) }
 
@@ -689,7 +715,9 @@ extension LispEvaluator {
       return (.signal(h.read), { v in _ = h.write(try self.requireSignal(self.promoteToValue(v))) })
     }
     let g = GraphAlgebra(ev: self)
-    let capStates = caps.map { _ in (v: makeState(), i: makeState()) }
+    let capStates = caps.map { cap in
+      (v: makeState(), i: net.eulerCapacitors.contains(cap.name) ? nil : makeState())
+    }
     let opampStates = opamps.map { _ in (vo: makeState(), dvo: makeState()) }
 
     let T = 1.0 / Double(DGenConfig.sampleRate)
@@ -706,7 +734,7 @@ extension LispEvaluator {
       let euler = net.eulerCapacitors.contains(cap.name)
       let gc = try g.div(g.mul(g.c(euler ? 1 : 2), graphValues["\(cap.name).value"]!), g.c(T))
       let vPrev = try g.add(capStates[k].v.read, g.c(opCap[cap.name] ?? 0))
-      let h = euler ? try g.mul(gc, vPrev) : try g.add(g.mul(gc, vPrev), capStates[k].i.read)
+      let h = euler ? try g.mul(gc, vPrev) : try g.add(g.mul(gc, vPrev), capStates[k].i!.read)
       companions[cap.name] = (gc, h)
       companionsD[cap.name] = (g.detach(gc), g.detach(h))
     }
@@ -718,12 +746,25 @@ extension LispEvaluator {
       integrators[op.name] = (vo, dvo)
       integratorsD[op.name] = (g.detach(vo), g.detach(dvo))
     }
-    let valuesD = graphValues.mapValues { g.detach($0) }
+    var valuesD: [String: EvalResult] = [:]
+    for (k, v) in graphValues.sorted(by: { $0.key < $1.key }) { valuesD[k] = g.detach(v) }
     let eq = CircuitEquations(alg: g, net: net, index: index, values: graphValues, fixed: fixed, companions: companions,
                               opampStates: integrators, period: T)
     let eqD = CircuitEquations(alg: g, net: net, index: index, values: valuesD, fixed: fixedD, companions: companionsD,
                                opampStates: integratorsD, period: T)
-    let nw = try eq.network(), nwD = try eqD.network()
+    let nw = try eq.network()
+    // Detached network shares nw's solved p and K under detach instead of
+    // running a second Gaussian elimination on detached inputs (v0/vf are unused
+    // by eqD.newton and eqD.residual).
+    let nwD = CircuitEquations<GraphAlgebra>.Network(
+      ports: try eqD.ports(),
+      map: nw.map,
+      distinct: nw.distinct,
+      v0: [],
+      vf: [],
+      p: nw.p.map { g.detach($0) },
+      k: nw.k.map { row in row.map { g.detach($0) } }
+    )
     let portStates = (0..<nw.distinct).map { _ in makeState() }
 
     // Newton under detach on the ports, from the previous sample's solution, then
@@ -731,26 +772,152 @@ extension LispEvaluator {
     let start = try (0..<nw.distinct).map { i in
       g.detach(try g.add(portStates[i].read, g.c(i < opU.count ? opU[i] : 0)))
     }
-    let ud = try eqD.newton(nwD, from: start, iterations: net.iterations, limit: 20, detach: g.detach)
+    let ud: [EvalResult]
+    if nw.distinct > 0 && ProcessInfo.processInfo.environment["DGEN_UNROLLED_NEWTON"] != "1" {
+      let lazyGraph = LazyGraphContext.current
+      var inputNodes: [NodeID] = []
+      func addInput(_ r: EvalResult) throws -> Int {
+        let idx = inputNodes.count
+        switch promoteToValue(r) {
+        case .float(let f): inputNodes.append(lazyGraph.constantNode(f))
+        case .signal(let s): inputNodes.append(s.nodeId)
+        case .tensor(let t): inputNodes.append(t.nodeId)
+        case .signalTensor(let st): inputNodes.append(st.nodeId)
+        default: throw LispError.typeError("circuit: newton input must be numeric")
+        }
+        return idx
+      }
+      for u in start { _ = try addInput(u) }
+      for p in nwD.p { _ = try addInput(p) }
+      for row in 0..<nwD.distinct {
+        for col in 0..<nwD.ports.count {
+          _ = try addInput(nwD.k[row][col])
+        }
+      }
+      var devices: [CircuitNewtonSpec.Device] = []
+      var k = 0
+      while k < nwD.ports.count {
+        let p = net.parts[nwD.ports[k].part]
+        switch p.kind {
+        case .diode:
+          devices.append(
+            .diode(
+              rawPort: k,
+              isIdx: try addInput(eqD.v(p, "is")),
+              nvtIdx: try addInput(eqD.v(p, "nvt"))))
+          k += 1
+        case .bjt:
+          devices.append(
+            .bjt(
+              rawPort: k,
+              isIdx: try addInput(eqD.v(p, "is")),
+              vtIdx: try addInput(eqD.v(p, "vt"))))
+          k += 2
+        case .triode:
+          devices.append(
+            .triode(
+              rawPort: k,
+              gIdx: try addInput(eqD.v(p, "g")),
+              cIdx: try addInput(eqD.v(p, "c")),
+              muIdx: try addInput(eqD.v(p, "mu")),
+              gammaIdx: try addInput(eqD.v(p, "gamma")),
+              ggIdx: try addInput(eqD.v(p, "gg")),
+              cgIdx: try addInput(eqD.v(p, "cg")),
+              xiIdx: try addInput(eqD.v(p, "xi")),
+              ig0Idx: try addInput(eqD.v(p, "ig0"))))
+          k += 2
+        case .opamp:
+          let st = integratorsD[p.name]!
+          devices.append(
+            .opamp(
+              rawPort: k,
+              srIdx: try addInput(eqD.v(p, "sr")),
+              gbwIdx: try addInput(eqD.v(p, "gbw")),
+              vmaxIdx: try addInput(eqD.v(p, "vmax")),
+              voIdx: try addInput(st.vo),
+              dvoIdx: try addInput(st.dvo)))
+          k += 1
+        case .resistor, .capacitor:
+          k += 1
+        }
+      }
+      var junctions: [CircuitNewtonSpec.JunctionEntry] = []
+      var seenJn = Set<String>()
+      for (r, port) in nwD.ports.enumerated() {
+        guard let jn = port.junction else { continue }
+        let m = nwD.map[r]
+        let key = "\(m.k):\(m.sign)"
+        if seenJn.insert(key).inserted {
+          junctions.append(
+            .init(
+              distinctPort: m.k,
+              dir: Float(m.sign),
+              nvtIdx: try addInput(jn.nvt),
+              isIdx: try addInput(jn.isat)))
+        }
+      }
+      var tanhPorts: [CircuitNewtonSpec.TanhPortEntry] = []
+      var seenTanh = Set<Int>()
+      for (r, port) in nwD.ports.enumerated() where port.tanhScale != nil {
+        let m = nwD.map[r]
+        if seenTanh.insert(m.k).inserted {
+          let p = net.parts[port.part]
+          tanhPorts.append(
+            .init(
+              distinctPort: m.k,
+              srIdx: try addInput(eqD.v(p, "sr")),
+              gbwIdx: try addInput(eqD.v(p, "gbw"))))
+        }
+      }
+      let spec = CircuitNewtonSpec(
+        distinctPorts: nwD.distinct,
+        rawPorts: nwD.ports.count,
+        portMap: nwD.map.map { .init(k: $0.k, sign: Float($0.sign)) },
+        devices: devices,
+        junctions: junctions,
+        tanhPorts: tanhPorts,
+        iterations: net.iterations,
+        limit: 20,
+        period: Float(T),
+        gOut: Float(eqD.gOut))
+      if let lanes {
+        ud = lazyGraph.circuitNewtonBatched(spec: spec, inputs: inputNodes, shape: [lanes]).map {
+          .signalTensor($0)
+        }
+      } else {
+        ud = lazyGraph.circuitNewtonScalar(spec: spec, inputs: inputNodes).map { .signal($0) }
+      }
+    } else {
+      ud = try eqD.newton(nwD, from: start, iterations: net.iterations, limit: 20, detach: g.detach)
+    }
     let us: [EvalResult]
     if nw.distinct == 0 {
       us = []
     } else {
       let (rFull, _, _) = try eq.residual(nw, ud, jacobian: false)
-      let (_, jDet, _) = try eqD.residual(nwD, ud, jacobian: true)
+      let (_, jDet, _) = try eqD.residual(nwD, ud, jacobian: true, computeResidual: false)
       let du = try eqD.solve(jDet, [rFull.map { try g.neg($0) }])[0]
       us = try ud.indices.map { i in try g.add(ud[i], du[i]) }
     }
-    let (_, _, fs) = try eq.residual(nw, eq.guardJunctions(nw, us), jacobian: false)
-    let xs = try eq.nodeVoltages(nw, fs)
+    let (fs, _) = try eq.currents(nw.ports, eq.rawVoltages(nw, eq.guardJunctions(nw, us)), jacobian: false)
+    var neededNodes = Set<Int>()
+    for cap in caps {
+      if let i = index[cap.nodes[0]] { neededNodes.insert(i) }
+      if let i = index[cap.nodes[1]] { neededNodes.insert(i) }
+    }
+    for op in opamps { if let i = index[op.nodes[2]] { neededNodes.insert(i) } }
+    for outNode in net.output { if let i = index[outNode] { neededNodes.insert(i) } }
+    let xs = try eq.nodeVoltages(nw, fs, only: neededNodes)
 
     // Advance the states.
     for i in 0..<nw.distinct { try portStates[i].write(g.sub(us[i], g.c(i < opU.count ? opU[i] : 0))) }
     for (k, cap) in caps.enumerated() {
       let v = try g.sub(eq.voltage(cap.nodes[0], xs), eq.voltage(cap.nodes[1], xs))
-      let comp = companions[cap.name]!
       try capStates[k].v.write(g.sub(v, g.c(opCap[cap.name] ?? 0)))
-      try capStates[k].i.write(g.sub(g.mul(comp.g, v), comp.h))
+      if let iState = capStates[k].i {
+        let comp = companions[cap.name]!
+        try iState.write(g.sub(g.mul(comp.g, v), comp.h))
+      }
     }
     var portOf: [Int: Int] = [:]
     for (i, port) in nw.ports.enumerated() where net.parts[port.part].kind == .opamp { portOf[port.part] = i }

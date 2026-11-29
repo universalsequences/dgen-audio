@@ -78,6 +78,8 @@ public class IRContext {
   /// Tensor compute nodes that should not emit code because their work is inlined
   /// into downstream reductions.
   public var skippedTensorComputeNodes: Set<NodeID> = []
+  /// Output SSA variables for each `.circuitNewton` node (ports 0..<P), read by `.circuitNewtonPort`.
+  public var circuitNewtonOutputs: [NodeID: [Lazy]] = [:]
   /// sumAxis nodes whose whole output was already written by a `matVecCall`
   /// emitted ahead of their region's element loop (C backend matmul fast path);
   /// their per-element emission is a no-op.

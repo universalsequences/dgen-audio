@@ -1400,6 +1400,15 @@ public class CRenderer: Renderer {
         expr += " : 0.0f)"
         return emitAssign(uop, expr, ctx)
       }
+    case .circuitNewton(let spec, let ins, let extraVarIds):
+      let uid = extractVarId(uop.value)
+      let inStrs = ins.map { g($0) }
+      var code = emitCircuitNewtonCode(spec: spec, ins: inStrs, uid: uid, isMetal: false)
+      code += "\n" + emitAssign(uop, "_cn\(uid)_u0", ctx)
+      for (idx, vid) in extraVarIds.enumerated() {
+        code += "\nfloat t\(vid) = _cn\(uid)_u\(idx + 1);"
+      }
+      return code
 
     case .store(let cell, let val):
       if uop.isSimd {

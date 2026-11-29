@@ -293,14 +293,29 @@ enum TrainEffectCommand {
       best = initial
       try save()
     }
+    let profile = ProcessInfo.processInfo.environment["DGEN_PROFILE"] != nil
+    let dumpKernels = ProcessInfo.processInfo.environment["DGEN_DUMP_KERNELS"].flatMap { $0.isEmpty ? nil : $0 }
     for step in 0..<o.steps {
       if inStream == 0 {
         let limit = max(0, n - o.stream * T)
         streamPos = (0..<B).map { _ in min(trainStarts.randomElement(using: &rng)!, limit) }
         graph.resetRecurrentState()
       }
+      let stepStart = CFAbsoluteTimeGetCurrent()
       graph.clearComputationGraph()
-      let l = try loss(streamPos, carried: inStream > 0, training: true).loss.backward(frames: T).reduce(0, +)
+      if step == 0, let dumpKernels { DGenConfig.kernelOutputPath = dumpKernels }
+      let (lossNode, _) = try loss(streamPos, carried: inStream > 0, training: true)
+      let buildMs = (CFAbsoluteTimeGetCurrent() - stepStart) * 1000
+      let l = try lossNode.backward(frames: T).reduce(0, +)
+      if step == 0, dumpKernels != nil { DGenConfig.kernelOutputPath = nil }
+      let stepMs = (CFAbsoluteTimeGetCurrent() - stepStart) * 1000
+      if profile && (step < 5 || step == o.steps - 1) {
+        let lt = graph.lastExecutionTiming
+        print(String(format: "[profile] step %d: total=%.1fms build=%.1fms compile=%.1fms runtime=%.1fms gpu=%.1fms cache=%@/%@",
+                     step + 1, stepMs, buildMs, lt.compilationMS, lt.runtimeCreationMS, lt.executionMS,
+                     lt.fullCompilationCacheHit ? "hit" : "miss", lt.runtimeCacheHit ? "hit" : "miss"))
+        if step == 1 { graph.profileGPU(frames: T) }
+      }
       if optimizers.isEmpty {
         let scales = Dictionary(learnables.map { ($0.name, $0.lrScale) }, uniquingKeysWith: { a, _ in a })
         let groups = Dictionary(grouping: store.order) { scales[$0] ?? 1 }

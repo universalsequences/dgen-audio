@@ -24,11 +24,18 @@ public class MetalRenderer: Renderer, UOpEmitter {
   private var cacheableLocalGlobals: Set<VarID> = []
   private var activeLocalGlobals: Set<VarID> = []
   private var preloadedInputGlobals: Set<VarID> = []
+  private var preloadedStaticInputGlobals: Set<VarID> = []
   /// Scalar state accessed at a fixed address inside a serial frame loop. Keep
   /// it in a register across frames and flush written values once.
   private var cacheableScalarMemoryCells: Set<CellID> = []
   private var cachedScalarMemoryWrites: Set<CellID> = []
   private var activeScalarMemoryCells: Set<CellID> = []
+  /// Per-lane state accessed strictly at `memory[cell + id]` inside a single
+  /// frame loop of a `fixedWithFrameLoop` / `selfManagedThreads` kernel.
+  private var cacheableLaneMemoryCells: Set<CellID> = []
+  private var cachedLaneMemoryWrites: Set<CellID> = []
+  private var activeLaneMemoryCells: Set<CellID> = []
+  private var activeLaneThreadIndexVars: Set<VarID> = []
   /// Set immediately before emitting a loop terminator whose body performs no
   /// device writes. Such a loop cannot need a device-memory ordering fence.
   private var omitCurrentLoopFence = false
@@ -652,6 +659,11 @@ public class MetalRenderer: Renderer, UOpEmitter {
         acc.union(variableIdsUsed(in: lazy))
       }
 
+    case .circuitNewton(_, let ins, _):
+      return ins.reduce(into: Set<VarID>()) { acc, lazy in
+        acc.formUnion(variableIdsUsed(in: lazy))
+      }
+
     case .mse(let a, let b):
       return variableIdsUsed(in: a).union(variableIdsUsed(in: b))
 
@@ -988,11 +1000,17 @@ public class MetalRenderer: Renderer, UOpEmitter {
     currentFrameOrder = scheduleItem.frameOrder
     cacheableLocalGlobals = reusableTopLevelGlobals(in: scheduleItem, ctx: ctx)
     preloadedInputGlobals = reusableInputGlobals(in: scheduleItem, ctx: ctx)
+    preloadedStaticInputGlobals = reusableStaticInputGlobals(in: scheduleItem, ctx: ctx)
     let scalarMemoryCache = reusableScalarMemoryCells(in: scheduleItem)
     cacheableScalarMemoryCells = scalarMemoryCache.cells
     cachedScalarMemoryWrites = scalarMemoryCache.writes
+    let laneMemoryCache = reusableLaneMemoryCells(in: scheduleItem)
+    cacheableLaneMemoryCells = laneMemoryCache.cells
+    cachedLaneMemoryWrites = laneMemoryCache.writes
+    activeLaneThreadIndexVars = laneMemoryCache.threadIndexVars
     activeLocalGlobals.removeAll(keepingCapacity: true)
     activeScalarMemoryCells.removeAll(keepingCapacity: true)
+    activeLaneMemoryCells.removeAll(keepingCapacity: true)
     let isGemmStagedKernel: Bool
     switch scheduleItem.dispatchMode {
     case .gemmStaged:
@@ -1037,7 +1055,18 @@ public class MetalRenderer: Renderer, UOpEmitter {
     }
 
     if hasCrossKernelBuffers {
-      parameters.append("    device float *t [[buffer(\(bufferIndex))]]")
+      let writesTape = scheduleItem.ops.contains { uop in
+        switch uop.op {
+        case .defineGlobal:
+          return true
+        case .mutate(let dst, _):
+          return ctx.globals.contains(extractVarId(dst))
+        default:
+          return valueProducingOp(uop.op) && ctx.globals.contains(extractVarId(uop.value))
+        }
+      }
+      let qualifier = writesTape ? "device float *t" : "device const float *t"
+      parameters.append("    \(qualifier) [[buffer(\(bufferIndex))]]")
       bufferIndex += 1
     }
 
@@ -1082,6 +1111,11 @@ public class MetalRenderer: Renderer, UOpEmitter {
     for id in preloadedInputGlobals.sorted() {
       kernels += "  float t\(id);\n"
     }
+    for id in preloadedStaticInputGlobals.sorted() {
+      let slot = ctx.getGlobalId(id)
+      kernels += "  const float t\(id) = t[\(slot)*frameCount + 0];\n"
+    }
+    activeLocalGlobals.formUnion(preloadedStaticInputGlobals)
     for cell in cacheableScalarMemoryCells.sorted() {
       kernels += "  float m\(cell) = memory[\(cell)];\n"
     }
@@ -1108,6 +1142,19 @@ public class MetalRenderer: Renderer, UOpEmitter {
         break
       }
 
+      let opensTopLevelFrameLoop: Bool
+      switch uop.op {
+      case .beginLoop, .beginReverseLoop:
+        opensTopLevelFrameLoop = renderLoopKinds.isEmpty
+      default:
+        opensTopLevelFrameLoop = false
+      }
+      if opensTopLevelFrameLoop && !cacheableLaneMemoryCells.isEmpty && activeLaneMemoryCells.isEmpty {
+        for cell in cacheableLaneMemoryCells.sorted() {
+          kernels += "\(String(repeating: "  ", count: indent))float m\(cell) = memory[\(cell) + id];\n"
+        }
+      }
+
       omitCurrentLoopFence = readOnlyLoopEnds.contains(uopIndex)
       kernels +=
         "\(String(repeating: "  ", count: indent))\(emit(uop, ctx: ctx))\n"
@@ -1120,14 +1167,25 @@ public class MetalRenderer: Renderer, UOpEmitter {
         if activeScalarMemoryCells.isEmpty {
           activeScalarMemoryCells.formUnion(cacheableScalarMemoryCells)
         }
+        if activeLaneMemoryCells.isEmpty {
+          activeLaneMemoryCells.formUnion(cacheableLaneMemoryCells)
+        }
       case .beginForLoop, .beginParallelRange:
         renderLoopKinds.append(false)
       case .endLoop:
-        if renderLoopKinds.popLast() == true && !activeScalarMemoryCells.isEmpty {
-          for cell in activeScalarMemoryCells.intersection(cachedScalarMemoryWrites).sorted() {
-            kernels += "\(String(repeating: "  ", count: indent))memory[\(cell)] = m\(cell);\n"
+        if renderLoopKinds.popLast() == true {
+          if !activeScalarMemoryCells.isEmpty {
+            for cell in activeScalarMemoryCells.intersection(cachedScalarMemoryWrites).sorted() {
+              kernels += "\(String(repeating: "  ", count: indent))memory[\(cell)] = m\(cell);\n"
+            }
+            activeScalarMemoryCells.removeAll(keepingCapacity: true)
           }
-          activeScalarMemoryCells.removeAll(keepingCapacity: true)
+          if !activeLaneMemoryCells.isEmpty {
+            for cell in activeLaneMemoryCells.intersection(cachedLaneMemoryWrites).sorted() {
+              kernels += "\(String(repeating: "  ", count: indent))memory[\(cell) + id] = m\(cell);\n"
+            }
+            activeLaneMemoryCells.removeAll(keepingCapacity: true)
+          }
         }
       case .endParallelRange:
         _ = renderLoopKinds.popLast()
@@ -1284,6 +1342,132 @@ public class MetalRenderer: Renderer, UOpEmitter {
     guard frameLoopCount == 1 else { return ([], []) }
     let cells = reads.union(writes).subtracting(disallowed)
     return (cells, writes.intersection(cells))
+  }
+
+  /// Per-lane state accessed strictly at `memory[cell + id]` inside the single
+  /// frame loop of a `fixedWithFrameLoop` or `selfManagedThreads` kernel (e.g.
+  /// batched circuit histories and BPTT carry cells). Each thread owns its own
+  /// disjoint slot `cell + id`, so keeping the state in a local register across
+  /// frames and flushing once after the loop avoids thousands of device-memory
+  /// round-trips per step.
+  private func reusableLaneMemoryCells(in scheduleItem: ScheduleItem) -> (
+    cells: Set<CellID>, writes: Set<CellID>, threadIndexVars: Set<VarID>
+  ) {
+    guard scheduleItem.frameOrder == .sequential,
+      scheduleItem.temporality != .static_
+    else { return ([], [], []) }
+    switch scheduleItem.dispatchMode {
+    case .fixedWithFrameLoop, .selfManagedThreads:
+      break
+    default:
+      return ([], [], [])
+    }
+
+    var threadIndexVars = Set<VarID>()
+    for uop in scheduleItem.ops {
+      if case .threadIndex = uop.op, case .variable(let v, _) = uop.value {
+        threadIndexVars.insert(v)
+      }
+    }
+    guard !threadIndexVars.isEmpty else { return ([], [], []) }
+
+    func isThreadIndex(_ value: Lazy) -> Bool {
+      if case .variable(let v, _) = value { return threadIndexVars.contains(v) }
+      return false
+    }
+
+    var frameLoopDepth = 0
+    var algorithmicDepth = 0
+    var frameLoopCount = 0
+    var reads = Set<CellID>()
+    var writes = Set<CellID>()
+    var disallowed = Set<CellID>()
+
+    for uop in scheduleItem.ops {
+      switch uop.op {
+      case .beginLoop, .beginReverseLoop:
+        if frameLoopDepth == 0 && algorithmicDepth == 0 { frameLoopCount += 1 }
+        frameLoopDepth += 1
+        continue
+      case .beginForLoop, .beginParallelRange:
+        algorithmicDepth += 1
+        continue
+      case .endLoop:
+        if algorithmicDepth > 0 { algorithmicDepth -= 1 } else { frameLoopDepth -= 1 }
+        continue
+      case .endParallelRange:
+        algorithmicDepth -= 1
+        continue
+      default:
+        break
+      }
+
+      let insideFrameLoop = frameLoopDepth > 0
+      switch uop.op {
+      case .memoryRead(let cell, let offset), .simdBroadcastLoad(let cell, let offset):
+        if insideFrameLoop && isThreadIndex(offset) {
+          reads.insert(cell)
+        } else {
+          disallowed.insert(cell)
+        }
+      case .memoryWrite(let cell, let offset, _):
+        if insideFrameLoop && isThreadIndex(offset) {
+          writes.insert(cell)
+        } else {
+          disallowed.insert(cell)
+        }
+      case .load(let cell), .store(let cell, _), .delay1(let cell, _), .noise(let cell),
+        .memoryAccumulate(let cell, _, _), .simdgroupLoad(let cell, _, _, _),
+        .simdgroupStore(_, let cell, _, _):
+        disallowed.insert(cell)
+      default:
+        break
+      }
+    }
+
+    guard frameLoopCount == 1 else { return ([], [], []) }
+    // Only promote cells that are actually READ in the loop (loop-carried histories/carries);
+    // promoting dozens of write-only cells inflates live register count across the whole loop.
+    let cells = reads.subtracting(disallowed)
+    return (cells, writes.intersection(cells), threadIndexVars)
+  }
+
+  /// Static (frame-invariant) tape inputs read repeatedly inside a sequential frame loop.
+  /// Preload only the most-reused ones (capped to avoid spilling registers); the rest
+  /// benefit from `device const float *t` constant-caching with zero register pressure.
+  private func reusableStaticInputGlobals(in scheduleItem: ScheduleItem, ctx: IRContext)
+    -> Set<VarID>
+  {
+    guard scheduleItem.frameOrder == .sequential,
+      scheduleItem.temporality == .frameBased
+    else { return [] }
+
+    let staticIds = Set(ctx.globals).intersection(staticGlobalVars)
+    guard !staticIds.isEmpty else { return [] }
+
+    let definitions = Set(
+      scheduleItem.ops.compactMap { uop -> VarID? in
+        guard valueProducingOp(uop.op), case .variable(let id, _) = uop.value else { return nil }
+        return id
+      })
+    var useCounts: [VarID: Int] = [:]
+    var mutated = Set<VarID>()
+    for uop in scheduleItem.ops {
+      for id in variableIdsUsed(in: uop.op) where staticIds.contains(id) {
+        useCounts[id, default: 0] += 1
+      }
+      if case .mutate(let destination, _) = uop.op,
+        case .variable(let id, _) = destination
+      {
+        mutated.insert(id)
+      }
+    }
+    let ranked = useCounts
+      .filter { id, count in count >= 3 && !definitions.contains(id) && !mutated.contains(id) }
+      .sorted { a, b in a.value != b.value ? a.value > b.value : a.key < b.key }
+      .prefix(16)
+      .map(\.key)
+    return Set(ranked)
   }
 
   func analyzeDependencies(scheduleItem: ScheduleItem, ctx: IRContext) -> (
@@ -1452,11 +1636,21 @@ public class MetalRenderer: Renderer, UOpEmitter {
       {
         return emitAssign(uop, "m\(base)", ctx)
       }
+      if activeLaneMemoryCells.contains(base), case .variable(let v, _) = offset,
+        activeLaneThreadIndexVars.contains(v)
+      {
+        return emitAssign(uop, "m\(base)", ctx)
+      }
       let cast = intCastPrefix(for: offset)
       return emitAssign(uop, "memory[\(base) + \(cast)\(g(offset))]", ctx)
     case .simdBroadcastLoad(let base, let offset):
       if activeScalarMemoryCells.contains(base), case .constant(_, let value) = offset,
         value == 0
+      {
+        return emitAssign(uop, "m\(base)", ctx)
+      }
+      if activeLaneMemoryCells.contains(base), case .variable(let v, _) = offset,
+        activeLaneThreadIndexVars.contains(v)
       {
         return emitAssign(uop, "m\(base)", ctx)
       }
@@ -1469,6 +1663,11 @@ public class MetalRenderer: Renderer, UOpEmitter {
       let result = emitAssign(uop, g(value), ctx) + "\n"
       if activeScalarMemoryCells.contains(base), case .constant(_, let scalar) = offset,
         scalar == 0
+      {
+        return result + "m\(base) = \(g(value));"
+      }
+      if activeLaneMemoryCells.contains(base), case .variable(let v, _) = offset,
+        activeLaneThreadIndexVars.contains(v)
       {
         return result + "m\(base) = \(g(value));"
       }
@@ -1519,16 +1718,22 @@ public class MetalRenderer: Renderer, UOpEmitter {
     case .selector(let mode, let options):
       // Metal: if mode <= 0 return 0, if mode <= 1 return options[0], etc.
       var expr = "0.0f"  // Default value
-
       // Build from the end backwards to match the priority order
       for (i, option) in options.enumerated().reversed() {
         expr = "metal::select(\(expr), \(g(option)), \(g(mode)) <= \(Float(i + 1)))"
       }
-
       // Final check for mode <= 0
       expr = "metal::select(\(expr), 0.0f, \(g(mode)) <= 0.0f)"
-
       return emitAssign(uop, expr, ctx)
+    case .circuitNewton(let spec, let ins, let extraVarIds):
+      let uid = extractVarId(uop.value)
+      let inStrs = ins.map { g($0) }
+      var code = emitCircuitNewtonCode(spec: spec, ins: inStrs, uid: uid, isMetal: true)
+      code += "\n" + emitAssign(uop, "_cn\(uid)_u0", ctx)
+      for (idx, vid) in extraVarIds.enumerated() {
+        code += "\nfloat t\(vid) = _cn\(uid)_u\(idx + 1);"
+      }
+      return code
 
     case .load(let cell):
       let state = activeScalarMemoryCells.contains(cell) ? "m\(cell)" : "memory[\(cell)]"
@@ -1937,7 +2142,7 @@ public class MetalRenderer: Renderer, UOpEmitter {
       .tan, .atan, .tanh, .exp, .log, .log10, .sqrt, .pow, .atan2, .mod,
       .gt, .gte, .lte, .lt, .eq, .min, .max, .floor, .ceil, .round,
       .noise, .memoryRead, .simdBroadcastLoad, .broadcastScalar, .latch, .eventLatch,
-      .gswitch, .selector, .hostSampleRate, .frameIndex, .threadIndex,
+      .gswitch, .selector, .circuitNewton, .hostSampleRate, .frameIndex, .threadIndex,
       .loadTape, .cast, .identity, .declareVar, .threadgroupRead,
       .threadgroupPositionX, .threadgroupPositionY, .threadgroupPositionZ,
       .threadIndexInThreadgroup, .simdgroupIndexInThreadgroup:

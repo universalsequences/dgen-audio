@@ -58,7 +58,7 @@ private func classify(_ op: Op) -> OpClass {
   // Arithmetic ops
   case .add, .sub, .mul, .div, .mod, .abs, .sign, .floor, .ceil, .round,
        .min, .max, .gt, .gte, .lt, .lte, .eq, .gswitch, .noise, .latch, .eventLatch,
-       .and, .or, .xor, .cast, .identity, .declareVar, .mutate, .selector:
+       .and, .or, .xor, .cast, .identity, .declareVar, .mutate, .selector, .circuitNewton:
     return .arithmetic
 
   // MSE is sub + square + add = 3 arithmetic ops, but we count it as 1 here

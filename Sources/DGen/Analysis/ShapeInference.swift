@@ -63,6 +63,9 @@ public func inferShape(op: LazyOp, inputs: [ValueShape], graph: Graph) throws ->
     }
     return .scalar
 
+  case .circuitNewton, .circuitNewtonPort:
+    return inputs.first ?? .scalar
+
   case .historyWrite(_):
     guard let firstInput = inputs.first else {
       throw DGenError.shapeInferenceFailed(op: "historyWrite", reason: "missing input")

@@ -18,7 +18,7 @@ private func containsSIMDBlockers(_ uops: [UOp], backend: Backend) -> Bool {
     switch uop.op {
     case .beginLoop, .beginForLoop, .beginReverseLoop, .beginParallelRange:
       return true
-    case .beginIf, .endIf, .mutate, .declareVar:
+    case .beginIf, .endIf, .mutate, .declareVar, .circuitNewton:
       if case .c = backend { return true }
     case .delay1:
       // The SIMD delay1 lowering (vextq_f32 + a 4-lane carry cell) is only
