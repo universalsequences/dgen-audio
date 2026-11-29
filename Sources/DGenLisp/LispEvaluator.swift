@@ -222,6 +222,8 @@ class LispEvaluator {
   var dataset: DatasetContext?
   /// `(learn ...)` values by name: every use of a name is the same graph value.
   var learnedScalars: [String: EvalResult] = [:]
+  /// Current numeric value of each `(learn ...)` name (file, trainer leaf or INIT).
+  var learnedNumbers: [String: Double] = [:]
   var rowLayouts: [String: RowLayout] = [:]
   var learnableTensors: [LearnableTensorInfo] = []
   var latentTables: [LatentTableInfo] = []
@@ -969,6 +971,8 @@ class LispEvaluator {
       return try evalFIR(regularArgs, attributes: attributePairs)
     case "learn":
       return try evalLearn(regularArgs, attributes: attributePairs)
+    case "circuit":
+      return try evalCircuit(regularArgs)
     case "detach":
       // Stop-gradient: identity forward, no gradient (implicit-solve / IFT steps).
       guard regularArgs.count == 1 else { throw LispError.invalidArgument("detach takes one argument") }
@@ -1336,7 +1340,7 @@ class LispEvaluator {
     }
   }
 
-  private func applyBinaryOp(_ lhs: EvalResult, _ rhs: EvalResult, op: String) throws -> EvalResult
+  func applyBinaryOp(_ lhs: EvalResult, _ rhs: EvalResult, op: String) throws -> EvalResult
   {
     let l = promoteToValue(lhs)
     let r = promoteToValue(rhs)
@@ -1510,7 +1514,7 @@ class LispEvaluator {
     return try applyUnaryMath(promoteToValue(val), fn: fn)
   }
 
-  private func applyUnaryMath(_ val: EvalResult, fn: String) throws -> EvalResult {
+  func applyUnaryMath(_ val: EvalResult, fn: String) throws -> EvalResult {
     switch val {
     case .float(let f):
       switch fn {

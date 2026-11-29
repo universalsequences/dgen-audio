@@ -36,14 +36,20 @@ extension LispEvaluator {
       [initial]
     }
     var value = weight.sum()
+    var number = Double(weight.getData()?.first ?? initial)
     if let raw = attrValue(attributes, "@min") {
       guard let lo = Double(raw) else { throw LispError.invalidArgument("learn \(name): @min must be a number") }
       value = DGenLazy.max(value, lo)
+      number = Swift.max(number, lo)
     }
     if let raw = attrValue(attributes, "@max") {
       guard let hi = Double(raw) else { throw LispError.invalidArgument("learn \(name): @max must be a number") }
       value = DGenLazy.min(value, hi)
+      number = Swift.min(number, hi)
     }
+    // The current numeric value, for forms that need numbers at evaluation
+    // time (a circuit's DC operating point).
+    learnedNumbers[name] = number
     learnedScalars[memoKey] = .tensor(value)
     return .tensor(value)
   }

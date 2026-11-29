@@ -177,9 +177,10 @@ final class CircuitRecoveryTests: DGenTestCase {
     return l.joined(separator: "\n")
   }
 
-  func testTrainEffectRecoversTriodeComponentValues() throws {
-    let sr = 48000.0, seconds = 4
-    // Rest state: settle the stage on silence.
+  /// Renders the reference stage at three drive levels into in/level/out wavs;
+  /// returns the settled rest state.
+  private func writeCapture(sampleRate sr: Double) throws -> Stage {
+    let seconds = 4
     var rest = Stage(Circuit(), sampleRate: sr)
     for _ in 0..<Int(sr) { _ = rest.step(0) }
     // Input: smoothed noise at three drive levels (clean, driven, clipping).
@@ -200,10 +201,11 @@ final class CircuitRecoveryTests: DGenTestCase {
     try FloatWav.write(dir.appendingPathComponent("in.wav"), x, sampleRate: rate)
     try FloatWav.write(dir.appendingPathComponent("level.wav"), level, sampleRate: rate)
     try FloatWav.write(dir.appendingPathComponent("out.wav"), y, sampleRate: rate)
-    let truth = Circuit()
-    let source = Self.patch(learned: ["Rp": truth.Rp * 1.5, "Rk": truth.Rk * 0.6], rest: rest, sampleRate: sr)
-    try source.write(to: dir.appendingPathComponent("triode.lisp"), atomically: true, encoding: .utf8)
+    return rest
+  }
 
+  private func train(_ source: String, steps: Int) throws -> (initial: Float, best: Float) {
+    try source.write(to: dir.appendingPathComponent("triode.lisp"), atomically: true, encoding: .utf8)
     var o = TrainEffectCommand.Options()
     o.patch = dir.appendingPathComponent("triode.lisp").path
     o.input = dir.appendingPathComponent("in.wav").path
@@ -212,16 +214,64 @@ final class CircuitRecoveryTests: DGenTestCase {
     o.frames = 2048
     o.warm = 1024
     o.batch = 8
-    o.steps = 200
+    o.steps = steps
     o.lr = 0.02
     o.evalEvery = 100
     o.holdoutEvery = 4
-    let log = try TrainEffectCommand.train(o)
-    XCTAssertLessThan(log.best, 0.1 * log.initial, "held-out ESR \(log.initial) -> \(log.best)")
-    func learned(_ name: String) throws -> Double {
-      let json = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("l\(name).json"))) as! [String: Any]
-      return exp((json["data"] as! [NSNumber])[0].doubleValue)
+    return try TrainEffectCommand.train(o)
+  }
+
+  private func learned(_ name: String) throws -> Double {
+    let json = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("l\(name).json"))) as! [String: Any]
+    return exp((json["data"] as! [NSNumber])[0].doubleValue)
+  }
+
+  /// The same stage as a `(circuit ...)` netlist; `learned` names start values.
+  private static func netlist(learned: [String: Double]) -> String {
+    let c = Circuit()
+    func v(_ name: String, _ value: Double) -> String {
+      learned[name].map { "(exp (learn \"l\(name)\" \(log($0))))" } ?? "\(value)"
     }
+    return """
+      (def y (circuit (* (in 2) (in 1))
+        (supply vb \(c.Vb))
+        (resistor  Rs   in a   \(c.Rs))
+        (capacitor Cin  a  b   \(v("Cin", c.Cin)))
+        (resistor  Rg   b  gnd \(c.Rg))
+        (resistor  Rgs  b  g   \(c.Rgs))
+        (triode    V1   g  p   k)
+        (resistor  Rk   k  gnd \(v("Rk", c.Rk)))
+        (capacitor Ck   k  gnd \(v("Ck", c.Ck)))
+        (resistor  Rp   vb p   \(v("Rp", c.Rp)))
+        (capacitor Cl   p  gnd \(v("Cl", c.Cl)))
+        (capacitor Cout p  o   \(v("Cout", c.Cout)))
+        (resistor  RL   o  gnd \(c.RL))
+        :output o))
+      (out (/ y 62.8) 1)
+      """
+  }
+
+  func testTrainEffectRecoversTriodeComponentValues() throws {
+    let sr = 48000.0
+    let rest = try writeCapture(sampleRate: sr)
+    let truth = Circuit()
+    let log = try train(Self.patch(learned: ["Rp": truth.Rp * 1.5, "Rk": truth.Rk * 0.6], rest: rest, sampleRate: sr), steps: 200)
+    XCTAssertLessThan(log.best, 0.1 * log.initial, "held-out ESR \(log.initial) -> \(log.best)")
+    XCTAssertEqual(try learned("Rp") / truth.Rp, 1, accuracy: 0.03)
+    XCTAssertEqual(try learned("Rk") / truth.Rk, 1, accuracy: 0.03)
+  }
+
+  /// The `(circuit ...)` form: the netlist of the same stage reproduces the
+  /// reference at the true values (a general nodal solve, not the hand-reduced
+  /// one above) and recovers Rp and Rk the same way.
+  func testCircuitFormMatchesAndRecoversTriodeStage() throws {
+    _ = try writeCapture(sampleRate: 48000)
+    let truth = Circuit()
+    let exact = try train(Self.netlist(learned: ["Rp": truth.Rp]), steps: 1)
+    XCTAssertLessThan(exact.initial, 1e-5, "netlist at the true values")
+    for name in ["lRp"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(name).json")) }
+    let log = try train(Self.netlist(learned: ["Rp": truth.Rp * 1.5, "Rk": truth.Rk * 0.6]), steps: 100)
+    XCTAssertLessThan(log.best, 0.1 * log.initial, "held-out ESR \(log.initial) -> \(log.best)")
     XCTAssertEqual(try learned("Rp") / truth.Rp, 1, accuracy: 0.03)
     XCTAssertEqual(try learned("Rk") / truth.Rk, 1, accuracy: 0.03)
   }

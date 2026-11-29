@@ -289,6 +289,45 @@ recording. Cutoffs and other positive, wide-range values train best in log
 space, as above; filters also train far better from an initial guess fitted to
 the measured frequency response than from a generic one.
 
+### `(circuit INPUT PART... :output NODE)`
+
+```lisp
+(def y (circuit (* (in 2) (in 1))           ; input node `in` driven by this signal
+  (supply    vb 300)
+  (resistor  Rs   in a   38000)
+  (capacitor Cin  a  b   22e-9)
+  (resistor  Rg   b  gnd 1e6)
+  (resistor  Rgs  b  g   68000)
+  (triode    V1   g  p   k)                 ; 12AX7 defaults; :mu :gamma :c :g ... override
+  (resistor  Rk   k  gnd 1500)
+  (capacitor Ck   k  gnd 22e-6)
+  (resistor  Rp   vb p   (exp (learn "lRp" 11.5)))   ; a trainable component value
+  (capacitor Cl   p  gnd 100e-12)
+  (capacitor Cout p  o   22e-9)
+  (resistor  RL   o  gnd 1e6)
+  :output o))
+(out (/ y 62.8) 1)
+```
+
+A netlist compiled to a differentiable per-sample simulation. Parts are
+`resistor`, `capacitor`, `diode` (`:is`, `:nvt`), `triode` (Dempwolf-Zoelzer
+model with grid current: `:g :c :mu :gamma :gg :cg :xi :ig0`) and `supply`
+(a fixed node voltage); nodes are names, `gnd` is ground, `:input` (default
+`in`) is the node driven by INPUT, and `:output` is a node or a pair `(A B)`.
+Every value is an expression, so `(learn ...)` makes a component value
+trainable with `train-effect`.
+
+Each sample: capacitors become trapezoidal companions; the nodes no
+nonlinear device touches are eliminated (the reduction depends only on
+component values, so it is computed once, not per sample); Newton iterates
+on the device nodes under `detach` from the previous sample's solution
+(`:iterations`, default 8), and one corrected step with the Jacobian detached
+carries the exact implicit-function gradient into every value. States start
+at the DC operating point, solved numerically from the values' current
+numbers (literals, arithmetic, `learn`). Component values heard only as
+products (R and C of one time constant, or every impedance scaled together)
+are not individually identifiable from audio: fix one reference value.
+
 ### `(detach x)` and implicit solves
 
 `(detach x)` passes `x` through but stops gradients. With it a per-sample
