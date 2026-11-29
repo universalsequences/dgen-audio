@@ -33,7 +33,7 @@ DEFAULT_CANDIDATES = [
     ["bjt_ce", "diode_clip_sym"],
     ["diode_clip_asym", "rc_lp"],
 ]
-GAINS = [1 / 64, 1 / 8, 1.0, 8.0, 64.0]
+GAINS = [1 / 64, 1 / 8, 1.0, 8.0, 64.0]  # --gains 3 uses [1/8, 1, 8]
 
 
 def train(run_dir: str, steps: int, frames: int, warm: int, lr: float, eval_every: int,
@@ -97,6 +97,8 @@ def main():
     ap.add_argument("--screen-steps", type=int, default=120)
     ap.add_argument("--fit-steps", type=int, default=1500)
     ap.add_argument("--keep", type=int, default=3)
+    ap.add_argument("--gains", type=int, default=5, choices=[3, 5],
+                    help="input scales screened: 5 (1/64..64) or 3 (1/8, 1, 8)")
     ap.add_argument("--frames", type=int, default=16384)
     ap.add_argument("--warm", type=int, default=8192)
     a = ap.parse_args()
@@ -107,7 +109,7 @@ def main():
         key = "+".join(chain)
         _, learnables = stages.chain_netlist(chain)
         starts = []
-        for gin in GAINS:
+        for gin in (GAINS if a.gains == 5 else [1 / 8, 1.0, 8.0]):
             # The closed-form output gain reports the target's polarity, so only
             # the matching sign is trained.
             sign = 1.0
