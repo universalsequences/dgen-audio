@@ -310,9 +310,11 @@ the measured frequency response than from a generic one.
 ```
 
 A netlist compiled to a differentiable per-sample simulation. Parts are
-`resistor`, `capacitor`, `diode` (`:is`, `:nvt`), `triode` (Dempwolf-Zoelzer
-model with grid current: `:g :c :mu :gamma :gg :cg :xi :ig0`) and `supply`
-(a fixed node voltage); nodes are names, `gnd` is ground, `:input` (default
+`resistor`, `capacitor` (`:method euler` for a stiff branch the trapezoid
+rule rings on), `diode` (`:is`, `:nvt`), `triode` (Dempwolf-Zoelzer model
+with grid current: `:g :c :mu :gamma :gg :cg :xi :ig0`), `opamp` (`(opamp
+NAME PLUS MINUS OUT)`, a slew-limited macromodel: `:sr :gbw :vmax`) and
+`supply` (a fixed node voltage); nodes are names, `gnd` is ground, `:input` (default
 `in`) is the node driven by INPUT, and `:output` is a node or a pair `(A B)`.
 Every value is an expression, so `(learn ...)` makes a component value
 trainable with `train-effect`.
@@ -321,7 +323,9 @@ Each sample: capacitors become trapezoidal companions; the nodes no
 nonlinear device touches are eliminated (the reduction depends only on
 component values, so it is computed once, not per sample); Newton iterates
 on the device nodes under `detach` from the previous sample's solution
-(`:iterations`, default 8), and one corrected step with the Jacobian detached
+(`:iterations`, default 8; diode nodes take SPICE-style limited steps and
+their exponential continues linearly past 40 nVt, an op-amp output starts from
+its integrator's prediction), and one corrected step with the Jacobian detached
 carries the exact implicit-function gradient into every value. States start
 at the DC operating point, solved numerically from the values' current
 numbers (literals, arithmetic, `learn`). Component values heard only as
