@@ -37,7 +37,7 @@ GAINS = [1 / 64, 1 / 8, 1.0, 8.0, 64.0]
 
 
 def train(run_dir: str, steps: int, frames: int, warm: int, lr: float, eval_every: int,
-          init_gain: bool = False) -> dict:
+          init_gain: bool = False, eval_batches: int = 0) -> dict:
     """Runs train-effect in run_dir (patch c.lisp); returns initial/best ESR and wall time.
     init_gain sets the output gain in closed form first (screening starts)."""
     t0 = time.time()
@@ -45,7 +45,8 @@ def train(run_dir: str, steps: int, frames: int, warm: int, lr: float, eval_ever
         [DGEN, "train-effect", "--patch", "c.lisp", "--input", "dry.wav", "--target", "wet.wav",
          "--cond", "cond.wav", "--frames", str(frames), "--warm", str(warm), "--batch", "8",
          "--steps", str(steps), "--eval-every", str(eval_every), "--lr", str(lr)]
-        + (["--init-gain", "gout"] if init_gain else []),
+        + (["--init-gain", "gout"] if init_gain else [])
+        + (["--eval-batches", str(eval_batches)] if eval_batches else []),
         cwd=run_dir, capture_output=True, text=True)
     log = proc.stdout + proc.stderr
     with open(os.path.join(run_dir, "train.log"), "a") as f:
@@ -57,6 +58,22 @@ def train(run_dir: str, steps: int, frames: int, warm: int, lr: float, eval_ever
             "best": last(r"saved best weights \(held-out ESR ([0-9.eE+-]+)\)"),
             "seconds": round(time.time() - t0, 1),
             "error": None if proc.returncode == 0 else log.strip().splitlines()[-1][:300]}
+
+
+def done_before(run_dir: str, text: str) -> dict | None:
+    """The result of an earlier run of the same patch in run_dir, if it finished."""
+    try:
+        if open(os.path.join(run_dir, "c.lisp")).read() != text:
+            return None
+        log = open(os.path.join(run_dir, "train.log")).read()
+    except OSError:
+        return None
+    best = re.findall(r"saved best weights \(held-out ESR ([0-9.eE+-]+)\)", log)
+    init = re.findall(r"initial held-out ESR ([0-9.eE+-]+|nan)", log)
+    if not best:
+        return None
+    return {"initial": float(init[0]) if init else float("nan"), "best": float(best[-1]),
+            "seconds": 0.0, "error": None, "reused": True}
 
 
 def setup(run_dir: str, target: str, text: str):
@@ -91,13 +108,26 @@ def main():
         _, learnables = stages.chain_netlist(chain)
         starts = []
         for gin in GAINS:
-            for sign in (1.0, -1.0):
+            # The closed-form output gain reports the target's polarity, so only
+            # the matching sign is trained.
+            sign = 1.0
+            for _ in range(2):
                 run = os.path.join(a.out, key, f"g{gin:g}_s{int(sign)}")
-                setup(run, a.target, stages.patch(chain, gin=gin, sign=sign))
-                r = train(run, a.screen_steps, a.frames // 2, a.warm // 2, 0.01, a.screen_steps, init_gain=True)
+                text = stages.patch(chain, gin=gin, sign=sign)
+                r = done_before(run, text)
+                if r is None:
+                    setup(run, a.target, text)
+                    # screening needs only a rough score: validate on 8 batches
+                    r = train(run, a.screen_steps, a.frames // 2, a.warm // 2, 0.01, a.screen_steps,
+                              init_gain=True, eval_batches=8)
+                flipped = "opposite polarity" in open(os.path.join(run, "train.log")).read()
+                if flipped and sign > 0:
+                    sign = -1.0
+                    continue
                 r.update(gin=gin, sign=sign, dir=run)
                 starts.append(r)
                 print(f"screen {key} gin={gin:g} sign={sign:+.0f}: {r['best']}", flush=True)
+                break
         ok = [s for s in starts if s["best"] == s["best"]]
         best = min(ok, key=lambda s: s["best"]) if ok else None
         results.append({"chain": chain, "learnables": len(learnables) + 2, "screen": starts,

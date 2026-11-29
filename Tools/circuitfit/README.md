@@ -26,6 +26,13 @@ How a candidate is fitted:
   input scale (a circuit driven into its rails has no gradient) and the
   output polarity (inverting vs non-inverting).
 - The best start of the top candidates is then fitted fully.
+- Screening runs validate on 8 held-out batches; a rerun reuses every
+  finished run whose patch is unchanged (resume).
+
+Stages are of two kinds: netlist stages (parts of a `(circuit ...)`) and DSP
+stages (dgenlisp code: the dynamics stages `comp_ff`, `comp_fb`, `opto`,
+`opto2`). A chain may mix them; each run of netlist stages becomes one
+circuit.
 
 Lessons that shaped this, from fitting known reference circuits: component
 values heard only as products (an RC time constant, the impedance level of

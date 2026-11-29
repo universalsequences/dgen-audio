@@ -22,6 +22,8 @@ class Param:
     name: str
     value: float
     learn: bool = True
+    unit: bool = False  # a fraction in (0, 1): learned as a logit instead of a log
+    linear: bool = False  # a signed value (a dB offset, an exponent): learned as is
 
 
 @dataclass
@@ -34,6 +36,9 @@ class Stage:
     params: list[Param]
     supply: float | None = None  # volts, if the stage needs a supply rail
     tags: set[str] = field(default_factory=set)
+    # "netlist": parts of a (circuit ...); "dsp": dgenlisp code from {i} (a
+    # signal expression) defining the signal {o}.
+    kind: str = "netlist"
 
     def render(self, prefix: str, inp: str, out: str, learn: bool = True,
                overrides: dict[str, float] | None = None) -> tuple[list[str], list[str]]:
@@ -42,7 +47,11 @@ class Stage:
         values = {}
         for p in self.params:
             v = overrides.get(p.name, p.value)
-            if learn and p.learn:
+            if learn and p.learn and p.linear:
+                values[p.name] = f'(learn "{prefix}.{p.name}" {v:.6f})'
+            elif learn and p.learn and p.unit:
+                values[p.name] = f'(/ 1 (+ 1 (exp (- 0 (learn "{prefix}.{p.name}" {math.log(v / (1 - v)):.6f})))))'
+            elif learn and p.learn:
                 values[p.name] = f'(exp (learn "{prefix}.{p.name}" {math.log(v):.6f}))'
             else:
                 values[p.name] = repr(v)
@@ -130,8 +139,8 @@ stage(name="bjt_ce", tags={"transistor", "gain"}, supply=9.0,
 
 stage(name="fuzz2", tags={"transistor", "gain", "clipper"}, supply=9.0,
       doc="Two-transistor germanium fuzz: shunt feedback from the second emitter to "
-          "the first base, collector-base Miller capacitors, output across the load "
-          "to the supply. Rc2 is the impedance reference.",
+          "the first base, collector-base Miller capacitors, AC-coupled output into "
+          "the load. Rc2 is the impedance reference.",
       parts=["(resistor {p}Rs {i} {p}a {Rs})",
              "(capacitor {p}Cin {p}a {p}b1 {Cin})",
              "(bjt {p}Q1 {p}b1 {p}c1 gnd :is {Is} :bf {Bf1} :br 10)",
@@ -145,10 +154,10 @@ stage(name="fuzz2", tags={"transistor", "gain", "clipper"}, supply=9.0,
              "(resistor {p}Ra {p}e2 {p}w {Ra})",
              "(resistor {p}Rb {p}w gnd {Rb})",
              "(capacitor {p}Ce {p}w gnd {Ce})",
-             "(capacitor {p}Cout {p}t {p}x {Cout})",
-             "(resistor {p}RL {p}x {s} {RL})",
-             # the output is the voltage across RL; a follower re-references it to ground
-             "(opamp {p}Ub {p}x {o} {o} :sr 13e6 :gbw 3e6 :vmax 12)"],
+             "(capacitor {p}Cout {p}t {o} {Cout})",
+             # the load returns to the supply in the original; the supply is AC ground,
+             # so returning it to ground gives the same audio at the output node
+             "(resistor {p}RL {o} gnd {RL})"],
       params=[Param("Rs", 10e3), Param("Cin", 2.2e-6), Param("Is", 5e-7), Param("Bf1", 70),
               Param("Bf2", 110), Param("Rf", 100e3), Param("Ccb", 22e-12), Param("R1", 33e3),
               Param("Rc2", 8.2e3, learn=False), Param("Rt", 330), Param("Ra", 50), Param("Rb", 950),
@@ -187,6 +196,112 @@ stage(name="opamp_fb_diodes", tags={"opamp", "clipper", "gain"},
               Param("Cf", 51e-12), Param("R1", 4.7e3, learn=False), Param("C1", 47e-9),
               Param("Is", 2.52e-9), Param("nVt", 0.045), Param("SR", 0.5e6), Param("GBW", 1e6)])
 
+# --- dynamics (behavioral dgenlisp stages) ------------------------------------
+# Time constants are in seconds; a one-pole smoother with time constant tau has
+# coefficient 1 - exp(-1 / (tau fs)). Levels are in dB re 1.0.
+
+_SMOOTH = """(defmacro {p}coef (tau) (- 1 (exp (/ -1 (* tau samplerate)))))"""
+
+stage(name="comp_ff", tags={"dynamics"}, kind="dsp",
+      doc="Feed-forward compressor: peak detector on the input with attack and "
+          "release, soft-knee threshold/ratio gain law, gain cell.",
+      parts=[_SMOOTH,
+             "(make-history {p}env)",
+             "(def {p}lvl (abs {i}))",
+             "(def {p}rise (gt {p}lvl (read-history {p}env)))",
+             "(def {p}c (+ (* {p}rise ({p}coef {Att})) (* (- 1 {p}rise) ({p}coef {Rel}))))",
+             "(def {p}e (+ (read-history {p}env) (* {p}c (- {p}lvl (read-history {p}env)))))",
+             "(write-history {p}env {p}e)",
+             "(def {p}db (* 8.685889638 (log (+ {p}e 1e-6))))",
+             "(def {p}over (- {p}db (* -1 {Thr})))",
+             "(def {p}knee (/ (* (max 0 (+ {p}over (* 0.5 {Knee}))) (max 0 (+ {p}over (* 0.5 {Knee})))) (* 2 {Knee})))",
+             "(def {p}excess (min {p}knee (max {p}over (* 0.5 {Knee}))))",
+             "(def {p}gr (* {p}excess (- 1 (/ 1 {Ratio}))))",
+             "(def {o} (* {i} (exp (* -0.115129255 {p}gr))))"],
+      params=[Param("Att", 0.005), Param("Rel", 0.1), Param("Thr", 20.0), Param("Ratio", 4.0),
+              Param("Knee", 6.0)])
+
+stage(name="comp_fb", tags={"dynamics"}, kind="dsp",
+      doc="Feedback compressor: the detector reads the output (previous sample).",
+      parts=[_SMOOTH,
+             "(make-history {p}env)",
+             "(make-history {p}y)",
+             "(def {p}lvl (abs (read-history {p}y)))",
+             "(def {p}rise (gt {p}lvl (read-history {p}env)))",
+             "(def {p}c (+ (* {p}rise ({p}coef {Att})) (* (- 1 {p}rise) ({p}coef {Rel}))))",
+             "(def {p}e (+ (read-history {p}env) (* {p}c (- {p}lvl (read-history {p}env)))))",
+             "(write-history {p}env {p}e)",
+             "(def {p}db (* 8.685889638 (log (+ {p}e 1e-6))))",
+             "(def {p}over (- {p}db (* -1 {Thr})))",
+             "(def {p}knee (/ (* (max 0 (+ {p}over (* 0.5 {Knee}))) (max 0 (+ {p}over (* 0.5 {Knee})))) (* 2 {Knee})))",
+             "(def {p}excess (min {p}knee (max {p}over (* 0.5 {Knee}))))",
+             "(def {p}gr (* {p}excess (- 1 (/ 1 {Ratio}))))",
+             "(def {o} (* {i} (exp (* -0.115129255 {p}gr))))",
+             "(write-history {p}y {o})"],
+      params=[Param("Att", 0.005), Param("Rel", 0.1), Param("Thr", 20.0), Param("Ratio", 4.0),
+              Param("Knee", 6.0)])
+
+stage(name="opto", tags={"dynamics"}, kind="dsp",
+      doc="Optical-cell compressor (feedback): the output drives a light level "
+          "with a fast attack; the cell's gain reduction recovers in two stages, "
+          "a fast fraction W with time constant Rel1 and the rest with Rel2.",
+      parts=[_SMOOTH,
+             "(make-history {p}y)",
+             "(make-history {p}fast)",
+             "(make-history {p}slow)",
+             "(def {p}drive (* {Sens} (abs (read-history {p}y))))",
+             # each state charges toward the drive with the attack, discharges with its release
+             "(def {p}uf (gt {p}drive (read-history {p}fast)))",
+             "(def {p}f (+ (read-history {p}fast) (* (+ (* {p}uf ({p}coef {Att})) (* (- 1 {p}uf) ({p}coef {Rel1}))) (- {p}drive (read-history {p}fast)))))",
+             "(def {p}us (gt {p}drive (read-history {p}slow)))",
+             "(def {p}s (+ (read-history {p}slow) (* (+ (* {p}us ({p}coef {Att})) (* (- 1 {p}us) ({p}coef {Rel2}))) (- {p}drive (read-history {p}slow)))))",
+             "(write-history {p}fast {p}f)",
+             "(write-history {p}slow {p}s)",
+             "(def {p}light (+ (* {W} {p}f) (* (- 1 {W}) {p}s)))",
+             # cell attenuation: 1 / (1 + light^Exp)
+             "(def {o} (/ {i} (+ 1 (exp (* {Exp} (log (+ {p}light 1e-9)))))))",
+             "(write-history {p}y {o})"],
+      params=[Param("Sens", 5.0), Param("Att", 0.01), Param("Rel1", 0.06), Param("Rel2", 1.5),
+              Param("W", 0.5, unit=True), Param("Exp", 1.5)])
+
+stage(name="opto2", tags={"dynamics"}, kind="dsp",
+      doc="Optical-cell compressor, feedback, with program-dependent timing: the "
+          "output drives the cell through a sidechain shelf; drive in dB is a "
+          "quadratic in the knob (in 2); two cell states charge with attack time "
+          "constants that fall with level (tau = exp(a + b ln level)) and discharge "
+          "with fixed releases, a fast fraction W and the rest slow.",
+      parts=[_SMOOTH,
+             "(make-history {p}y)",
+             "(make-history {p}hp)",
+             "(make-history {p}fast)",
+             "(make-history {p}slow)",
+             "(def {p}k (- (in 2) 0.5))",
+             "(def {p}gain (exp (* 0.115129255 (+ {D0} (* {p}k (+ {D1} (* {D2} {p}k)))))))",
+             # sidechain: the output plus a high-pass shelf of it (TPT one-pole)
+             "(def {p}G (/ {Fsc} (+ samplerate {Fsc})))",
+             "(def {p}v (* (- (read-history {p}y) (read-history {p}hp)) {p}G))",
+             "(def {p}lp (+ {p}v (read-history {p}hp)))",
+             "(write-history {p}hp (+ {p}lp {p}v))",
+             "(def {p}sc (+ (read-history {p}y) (* {Hsc} (- (read-history {p}y) {p}lp))))",
+             "(def {p}drive (* {p}gain (abs {p}sc)))",
+             "(def {p}ll (log (+ {p}drive 1e-6)))",
+             "(def {p}uf (gt {p}drive (read-history {p}fast)))",
+             "(def {p}cf (+ (* {p}uf ({p}coef (exp (+ {Af} (* {Bf} {p}ll))))) (* (- 1 {p}uf) ({p}coef {Rel1}))))",
+             "(def {p}f (+ (read-history {p}fast) (* {p}cf (- {p}drive (read-history {p}fast)))))",
+             "(def {p}us (gt {p}drive (read-history {p}slow)))",
+             "(def {p}cs (+ (* {p}us ({p}coef (exp (+ {As} (* {Bs} {p}ll))))) (* (- 1 {p}us) ({p}coef {Rel2}))))",
+             "(def {p}s (+ (read-history {p}slow) (* {p}cs (- {p}drive (read-history {p}slow)))))",
+             "(write-history {p}fast {p}f)",
+             "(write-history {p}slow {p}s)",
+             "(def {p}light (+ (* {W} {p}f) (* (- 1 {W}) {p}s)))",
+             "(def {o} (/ {i} (+ 1 (exp (* {Exp} (log (+ {p}light 1e-9)))))))",
+             "(write-history {p}y {o})"],
+      params=[Param("D0", 10.0, linear=True), Param("D1", 60.0, linear=True), Param("D2", 0.0, linear=True),
+              Param("Fsc", 300.0), Param("Hsc", 0.5),
+              Param("Af", -4.6, linear=True), Param("Bf", -0.5, linear=True),
+              Param("As", -2.3, linear=True), Param("Bs", -0.5, linear=True),
+              Param("Rel1", 0.26), Param("Rel2", 3.0), Param("W", 0.75, unit=True), Param("Exp", 1.5)])
+
 
 def chain_netlist(stages: list[str], learn: bool = True,
                   overrides: dict[str, dict[str, float]] | None = None) -> tuple[str, list[str]]:
@@ -207,6 +322,44 @@ def chain_netlist(stages: list[str], learn: bool = True,
     return "\n  ".join(supplies + lines), learnables
 
 
+def chain_code(stages: list[str], inp: str, learn: bool = True, iterations: int | None = None,
+               overrides: dict[str, dict[str, float]] | None = None) -> tuple[str, str]:
+    """dgenlisp code for a chain that may mix netlist and DSP stages: each run of
+    netlist stages is one (circuit ...), DSP stages work on signals between
+    them. Returns (code, name of the output signal)."""
+    overrides = overrides or {}
+    code: list[str] = []
+    sig = inp
+    k = 0
+    seg = 0
+    it = f" :iterations {iterations}" if iterations else ""
+    while k < len(stages):
+        st = LIBRARY[stages[k]]
+        if st.kind == "dsp":
+            out = f"y{k}"
+            lines, _ = st.render(f"s{k}", sig, out, learn=learn, overrides=overrides.get(f"s{k}"))
+            code += lines
+            sig = out
+            k += 1
+            continue
+        j = k
+        while j < len(stages) and LIBRARY[stages[j]].kind == "netlist":
+            j += 1
+        lines, supplies = [], []
+        nodes = ["in"] + [f"n{m}" for m in range(k + 1, j)] + ["out"]
+        for m in range(k, j):
+            ls, ss = LIBRARY[stages[m]].render(f"s{m}", nodes[m - k], nodes[m - k + 1], learn=learn,
+                                                 overrides=overrides.get(f"s{m}"))
+            lines += ls
+            supplies += ss
+        out = f"c{seg}"
+        code.append(f"(def {out} (circuit {sig}\n  " + "\n  ".join(supplies + lines) + f"\n  :output out{it}))")
+        sig = out
+        seg += 1
+        k = j
+    return "\n".join(code), sig
+
+
 def patch(stages: list[str], gin: float = 1.0, gout: float = 1.0, sign: float = 1.0,
           learn: bool = True, iterations: int | None = None,
           overrides: dict[str, dict[str, float]] | None = None) -> str:
@@ -214,11 +367,10 @@ def patch(stages: list[str], gin: float = 1.0, gout: float = 1.0, sign: float = 
     and a learned input gain, the chain, a learned output gain and a fixed sign.
     The output gain has no physical meaning and may be off by orders of
     magnitude at the start, so it learns 20x faster (log space)."""
-    body, _ = chain_netlist(stages, learn=learn, overrides=overrides)
-    it = f" :iterations {iterations}" if iterations else ""
-    return (f'(def y (circuit (* (exp (learn "gin" {math.log(gin):.6f})) (* (in 2) (in 1)))\n'
-            f"  {body}\n  :output out{it}))\n"
-            f'(out (* {sign} (* (exp (learn "gout" {math.log(gout):.6f} @lr 20)) y)) 1)\n')
+    x = f'(* (exp (learn "gin" {math.log(gin):.6f})) (* (in 2) (in 1)))'
+    code, y = chain_code(stages, "x", learn=learn, iterations=iterations, overrides=overrides)
+    return (f"(def x {x})\n{code}\n"
+            f'(out (* {sign} (* (exp (learn "gout" {math.log(gout):.6f} @lr 20)) {y})) 1)\n')
 
 
 if __name__ == "__main__":

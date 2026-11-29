@@ -35,12 +35,15 @@ enum TrainEffectCommand {
     /// Length of the held-out/training blocks in seconds (longer for devices with
     /// seconds of memory, so held-out snippets can be long).
     var holdoutBlock: Float = 1
+    /// Validate on at most this many batches (evenly spaced over the held-out
+    /// snippets); 0 = all. Cheap screening runs need only a rough score.
+    var evalBatches = 0
   }
 
   static let usage = """
     usage: dgenlisp train-effect --patch fx.lisp --input in.wav --target out.wav
              [--cond knob.wav] [--init-gain NAME] [--frames 4096] [--warm 1024] [--batch 16] [--steps 2000] [--lr 0.003]
-             [--stream K] [--eval-every 100] [--holdout-every 5] [--holdout-block 1]
+             [--stream K] [--eval-every 100] [--holdout-every 5] [--holdout-block 1] [--eval-batches N]
     """
 
   static func run(arguments: [String]) -> Never {
@@ -74,6 +77,7 @@ enum TrainEffectCommand {
       case "--stream": o.stream = int(1)
       case "--eval-every": o.evalEvery = int(1)
       case "--holdout-every": o.holdoutEvery = int(2)
+      case "--eval-batches": o.evalBatches = int(0)
       case "--holdout-block":
         let v = next()
         guard let b = Float(v), b > 0 else { fail("--holdout-block needs a positive number of seconds, got \(v)") }
@@ -238,13 +242,14 @@ enum TrainEffectCommand {
       // held-out snippets (a mean of per-batch ratios would let quiet
       // batches dominate).
       var error: Float = 0, energy: Float = 0
-      var k = 0
-      while k + B <= valStarts.count {
+      let batches = valStarts.count / B
+      let used = o.evalBatches > 0 ? min(o.evalBatches, batches) : batches
+      for i in 0..<used {
+        let k = (i * batches / max(used, 1)) * B
         graph.clearComputationGraph()
         let (batchLoss, batchEnergy) = try loss(Array(valStarts[k..<(k + B)]), carried: false, training: false)
         error += try batchLoss.realize(frames: T).reduce(0, +) * batchEnergy
         energy += batchEnergy
-        k += B
       }
       graph.resetRecurrentState()
       return error / max(energy, 1e-12)

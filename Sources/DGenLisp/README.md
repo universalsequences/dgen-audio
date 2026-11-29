@@ -224,6 +224,9 @@ dgenlisp train-effect --patch fx.lisp --input dry.wav --target wet.wav \
   for a capture whose output level is unknown (the polarity is reported).
 - A step whose loss is not finite (a model driven far outside its working
   range) is skipped instead of poisoning the weights.
+- `--eval-batches N` validates on N evenly spaced held-out batches instead
+  of all of them (quick screening runs); `--holdout-block SECONDS` lengthens
+  the held-out blocks (default 1 s) for devices with seconds of memory.
 - `--cond knob.wav` supplies a conditioning signal, sample-aligned with the
   input and read as `(in 2)`: e.g. the setting of a drive knob, with renders at
   several settings concatenated, so one patch learns how the device responds
