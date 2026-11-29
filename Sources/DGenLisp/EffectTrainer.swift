@@ -32,12 +32,15 @@ enum TrainEffectCommand {
     var stream = 1
     var evalEvery = 100
     var holdoutEvery = 5
+    /// Length of the held-out/training blocks in seconds (longer for devices with
+    /// seconds of memory, so held-out snippets can be long).
+    var holdoutBlock: Float = 1
   }
 
   static let usage = """
     usage: dgenlisp train-effect --patch fx.lisp --input in.wav --target out.wav
              [--cond knob.wav] [--init-gain NAME] [--frames 4096] [--warm 1024] [--batch 16] [--steps 2000] [--lr 0.003]
-             [--stream K] [--eval-every 100] [--holdout-every 5]
+             [--stream K] [--eval-every 100] [--holdout-every 5] [--holdout-block 1]
     """
 
   static func run(arguments: [String]) -> Never {
@@ -71,6 +74,10 @@ enum TrainEffectCommand {
       case "--stream": o.stream = int(1)
       case "--eval-every": o.evalEvery = int(1)
       case "--holdout-every": o.holdoutEvery = int(2)
+      case "--holdout-block":
+        let v = next()
+        guard let b = Float(v), b > 0 else { fail("--holdout-block needs a positive number of seconds, got \(v)") }
+        o.holdoutBlock = b
       case "-h", "--help": print(usage); exit(0)
       default: fail("unknown option \(arguments[i])\n\(usage)")
       }
@@ -118,7 +125,7 @@ enum TrainEffectCommand {
     defer { graph.carryRecurrentState = savedCarry }
 
     // Held-out split: every holdoutEvery-th one-second block.
-    let block = Int(sr)
+    let block = Int(sr * o.holdoutBlock)
     let heldIndex = min(2, o.holdoutEvery - 1)
     func held(_ s: Int) -> Bool { (s / block) % o.holdoutEvery == heldIndex }
     func starts(heldOut: Bool) -> [Int] {
@@ -297,10 +304,11 @@ enum TrainEffectCommand {
         }
       }
       let decay = Float(pow(0.1, Double(step) / Double(max(o.steps, 1))))
-      // A non-finite loss (a model driven far outside its working range, e.g. a
-      // circuit candidate at a wrong input level) must not poison the weights:
-      // skip that step's update.
-      let finite = l.isFinite
+      // A non-finite loss or gradient (a model driven far outside its working
+      // range, e.g. a circuit candidate at a wrong input level) must not poison
+      // the weights: skip that step's update.
+      let gradientsFinite = store.leaves.values.allSatisfy { $0.grad?.getData()?.allSatisfy(\.isFinite) ?? true }
+      let finite = l.isFinite && gradientsFinite
       if !finite { skipped += 1 }
       for (scale, adam) in optimizers {
         adam.lr = o.lr * scale * decay
@@ -320,7 +328,7 @@ enum TrainEffectCommand {
       }
     }
     if skipped > 0 {
-      print("warning: skipped \(skipped) step(s) whose loss was not finite")
+      print("warning: skipped \(skipped) step(s) whose loss or gradients were not finite")
     }
     if best.isFinite {
       print("saved best weights (held-out ESR \(String(format: "%.4f", best))) to \(learnables.compactMap(\.file).joined(separator: ", "))")

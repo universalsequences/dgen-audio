@@ -330,7 +330,7 @@ linear network is solved for the nonlinear devices' port voltages (diode
 Vak, transistor Vbe/Vbc, triode Vgk/Vak, op-amp V+ - V-) as u = p - K f(u),
 where K depends only on component values, so it is computed once, not per
 sample; Newton runs on those few ports under `detach` from the previous
-sample's solution (`:iterations`, default 12), with SPICE's logarithmic
+sample's solution (`:iterations`, default 16), with SPICE's logarithmic
 junction limiting and the exponential continued linearly past 30 nVt; one
 corrected step with the Jacobian detached then carries the exact
 implicit-function gradient into every value. An op-amp output is a stiff
