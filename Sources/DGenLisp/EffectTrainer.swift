@@ -69,7 +69,7 @@ enum TrainEffectCommand {
       case "--frames": o.frames = int(64)
       case "--warm": o.warm = int(0)
       case "--batch": o.batch = int(1)
-      case "--steps": o.steps = int(1)
+      case "--steps": o.steps = int(0)  // 0 only evaluates the starting weights
       case "--lr":
         let v = next()
         guard let lr = Float(v), lr > 0 else { fail("--lr needs a positive number, got \(v)") }
@@ -295,10 +295,16 @@ enum TrainEffectCommand {
     }
     let profile = ProcessInfo.processInfo.environment["DGEN_PROFILE"] != nil
     let dumpKernels = ProcessInfo.processInfo.environment["DGEN_DUMP_KERNELS"].flatMap { $0.isEmpty ? nil : $0 }
+    // DGEN_GRADCHECK=1: every step trains on the same evenly spaced snippets and
+    // prints its loss and gradients (summed per learnable), for comparison with
+    // finite differences.
+    let gradCheck = ProcessInfo.processInfo.environment["DGEN_GRADCHECK"] != nil
     for step in 0..<o.steps {
       if inStream == 0 {
         let limit = max(0, n - o.stream * T)
-        streamPos = (0..<B).map { _ in min(trainStarts.randomElement(using: &rng)!, limit) }
+        streamPos = gradCheck
+          ? (0..<B).map { min(trainStarts[$0 * trainStarts.count / B], limit) }
+          : (0..<B).map { _ in min(trainStarts.randomElement(using: &rng)!, limit) }
         graph.resetRecurrentState()
       }
       let stepStart = CFAbsoluteTimeGetCurrent()
@@ -327,6 +333,13 @@ enum TrainEffectCommand {
       // A non-finite loss or gradient (a model driven far outside its working
       // range, e.g. a circuit candidate at a wrong input level) must not poison
       // the weights: skip that step's update.
+      if gradCheck {
+        let grads = store.order.map { name in
+          // A tensor learnable reports the sum of its gradient.
+          String(format: "%@ %.6e", name, store.leaves[name]?.grad?.getData()?.reduce(0, +) ?? .nan)
+        }
+        print(String(format: "[gradcheck] step %d loss %.8e  ", step + 1, l) + grads.joined(separator: "  "))
+      }
       let gradientsFinite = store.leaves.values.allSatisfy { $0.grad?.getData()?.allSatisfy(\.isFinite) ?? true }
       let finite = l.isFinite && gradientsFinite
       if !finite { skipped += 1 }

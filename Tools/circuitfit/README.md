@@ -22,12 +22,15 @@ How a candidate is fitted:
   without a fixed one the values drift and stop meaning anything.
 - The output gain is set in closed form before training (`--init-gain`) and
   learns 20x faster; it has no physical meaning.
-- Short screening fits search what gradients cannot fix from a bad start: the
-  input scale (a circuit driven into its rails has no gradient) and the
-  output polarity (inverting vs non-inverting).
-- The best start of the top candidates is then fitted fully.
-- Screening runs validate on 8 held-out batches; a rerun reuses every
-  finished run whose patch is unchanged (resume).
+- Many starts per candidate cover what gradients cannot fix from a bad start:
+  the input scale (a circuit driven into its rails has no gradient), the
+  library values plus `--starts - 1` random scatterings of them (a filter
+  corner 20x away takes more steps to travel than a screen allows), and the
+  output polarity of each, found by a zero-step probe (`--steps 0`).
+- Starts compete by successive halving (`--budgets 20,40,80,160`): all train
+  for the first budget, the better half continue from their best weights for
+  the next, and so on, validating on 8 held-out batches.
+- The best start of each of the top `--keep` candidates is then fitted fully.
 
 Stages are of two kinds: netlist stages (parts of a `(circuit ...)`) and DSP
 stages (dgenlisp code: the dynamics stages `comp_ff`, `comp_fb`, `opto`,
@@ -39,4 +42,8 @@ values heard only as products (an RC time constant, the impedance level of
 the whole stage) are not individually identifiable, and some parameters
 barely affect the sound (a tube's grid-current constants); low-frequency
 corners need training snippets several time constants long; filters train
-far better from a frequency-domain initial guess than from a generic one.
+far better from a frequency-domain initial guess than from a generic one;
+coupling capacitors between nonlinear stages are structural, not detail (a
+clipper's diodes charge them unevenly, shifting its bias with level: without
+that capacitor the op-amp clipper reference could not be matched by any
+values).

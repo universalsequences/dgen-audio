@@ -166,18 +166,24 @@ stage(name="fuzz2", tags={"transistor", "gain", "clipper"}, supply=9.0,
 # --- clippers ---------------------------------------------------------------
 
 stage(name="diode_clip_sym", tags={"clipper"},
-      doc="Shunt clipper: fixed series resistor into antiparallel diodes to ground.",
-      parts=["(resistor {p}R {i} {o} {R})",
+      doc="Shunt clipper: coupling capacitor and fixed series resistor into "
+          "antiparallel diodes to ground. The diodes charge the coupling capacitor "
+          "unevenly when they clip, shifting the bias with level (blocking).",
+      parts=["(capacitor {p}Cc {i} {p}c {Cc})",
+             "(resistor {p}R {p}c {o} {R})",
              "(diode {p}Dp {o} gnd :is {Is} :nvt {nVt})",
              "(diode {p}Dn gnd {o} :is {Is} :nvt {nVt})"],
-      params=[Param("R", 1e3, learn=False), Param("Is", 2.52e-9), Param("nVt", 0.045)])
+      params=[Param("Cc", 1e-6), Param("R", 1e3, learn=False), Param("Is", 2.52e-9),
+              Param("nVt", 0.045)])
 
 stage(name="diode_clip_asym", tags={"clipper"},
-      doc="Shunt clipper with independent diodes for each polarity (asymmetric).",
-      parts=["(resistor {p}R {i} {o} {R})",
+      doc="Shunt clipper with independent diodes for each polarity (asymmetric), "
+          "behind a coupling capacitor.",
+      parts=["(capacitor {p}Cc {i} {p}c {Cc})",
+             "(resistor {p}R {p}c {o} {R})",
              "(diode {p}Dp {o} gnd :is {IsP} :nvt {nVtP})",
              "(diode {p}Dn gnd {o} :is {IsN} :nvt {nVtN})"],
-      params=[Param("R", 1e3, learn=False), Param("IsP", 2.52e-9), Param("nVtP", 0.045),
+      params=[Param("Cc", 1e-6), Param("R", 1e3, learn=False), Param("IsP", 2.52e-9), Param("nVtP", 0.045),
               Param("IsN", 2.52e-9), Param("nVtN", 0.09)])
 
 stage(name="opamp_fb_diodes", tags={"opamp", "clipper", "gain"},
@@ -358,6 +364,20 @@ def chain_code(stages: list[str], inp: str, learn: bool = True, iterations: int 
         seg += 1
         k = j
     return "\n".join(code), sig
+
+
+def random_overrides(stages: list[str], rng, spread: float = 10.0) -> dict[str, dict[str, float]]:
+    """A random start for a chain: every learnable log-space value multiplied by
+    a log-uniform factor in [1/spread, spread]. Signed and fractional values
+    (dB offsets, exponents, mixes) keep their defaults."""
+    out: dict[str, dict[str, float]] = {}
+    for k, name in enumerate(stages):
+        st = LIBRARY[name]
+        ov = {p.name: p.value * math.exp(rng.uniform(-math.log(spread), math.log(spread)))
+              for p in st.params if p.learn and not p.linear and not p.unit}
+        if ov:
+            out[f"s{k}"] = ov
+    return out
 
 
 def patch(stages: list[str], gin: float = 1.0, gout: float = 1.0, sign: float = 1.0,

@@ -222,6 +222,8 @@ dgenlisp train-effect --patch fx.lisp --input dry.wav --target wet.wav \
 - `--init-gain NAME` sets the learnable log output gain NAME (used as
   `(* (exp (learn NAME 0)) y)`) to the least-squares gain before training,
   for a capture whose output level is unknown (the polarity is reported).
+  With `--steps 0` nothing is trained: the run only reports the gain,
+  polarity and held-out ESR of the starting weights.
 - A step whose loss is not finite (a model driven far outside its working
   range) is skipped instead of poisoning the weights.
 - `--eval-batches N` validates on N evenly spaced held-out batches instead
