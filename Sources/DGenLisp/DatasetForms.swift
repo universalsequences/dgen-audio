@@ -89,6 +89,8 @@ struct LearnableTensorInfo: Equatable {
   /// Learning-rate multiplier (`@lr` on lstm/fir); trainers that support
   /// parameter groups step each scale with its own optimizer.
   var lrScale: Float = 1
+  /// A `(learn ...)` scalar: under a population it holds one value per start.
+  var perStart = false
 }
 
 struct RowDataInfo: Equatable {
@@ -159,6 +161,14 @@ final class DatasetContext {
   var latentOut: [Tensor] = []
   /// Effect training: per-lane audio for `(in N)` (0-indexed channel -> [B]).
   var audioInputs: [Int: SignalTensor] = [:]
+  /// Effect training: independent parameter sets ("starts") trained side by
+  /// side, each on its own block of rows. A `(learn ...)` scalar then holds
+  /// one value per start, which `populationLearnable` (name, per-start values)
+  /// supplies as a per-row leaf: each start's value repeated over its rows (a
+  /// broadcast [S] -> [rows] would put a sum across rows into the backward of
+  /// every recurrence, serializing it), kept tied by summing gradients per start.
+  var population = 1
+  var populationLearnable: ((String, [Float]) throws -> Tensor)? = nil
 
   init(
     rows: Int, frames: Int, sampleRate: Float, rowMode: RowMode,

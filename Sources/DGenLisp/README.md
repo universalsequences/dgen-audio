@@ -229,6 +229,15 @@ dgenlisp train-effect --patch fx.lisp --input dry.wav --target wet.wav \
 - `--eval-batches N` validates on N evenly spaced held-out batches instead
   of all of them (quick screening runs); `--holdout-block SECONDS` lengthens
   the held-out blocks (default 1 s) for devices with seconds of memory.
+- `--population S` trains S independent sets of the patch's `(learn ...)`
+  scalars side by side in one run (the starts of a search): each start gets
+  its own `--batch` lanes of the same snippets, and its own held-out ESR,
+  closed-form gain and best weights. Weight files hold one value per start (a
+  one-value file seeds all of them), and the output polarity found by
+  `--init-gain` is kept per start in `polarity.json` beside the patch. A start
+  whose gradients stop being finite is frozen; the others keep training. The
+  GPU runs many lanes for little more than the time of a few, so 16-32 starts
+  of 8 lanes cost about a fifth per start of separate runs.
 - `--cond knob.wav` supplies a conditioning signal, sample-aligned with the
   input and read as `(in 2)`: e.g. the setting of a drive knob, with renders at
   several settings concatenated, so one patch learns how the device responds

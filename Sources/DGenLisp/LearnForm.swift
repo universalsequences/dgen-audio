@@ -32,10 +32,13 @@ extension LispEvaluator {
     let initial = try requireFloat(evaluateAST(args[1]))
     let file = attrValue(attributes, "@file").map(unquote) ?? "\(name).json"
     let lrScale = try learningRateScale(attributes, form: "learn")
-    let weight = try learnableWeight(name, file: file, shape: [1], form: "learn", lrScale: lrScale) {
-      [initial]
-    }
-    var value = weight.sum()
+    // Under a population trainer, one value per start, supplied one per row.
+    let weight = try learnableWeight(
+      name, file: file, shape: [1], form: "learn", lrScale: lrScale, perStart: true
+    ) { [initial] }
+    var value = weight.shape == [1] ? weight.sum() : weight
+    // A circuit's DC operating point is computed from these numbers once; under
+    // a population it is start 0's (a start far from it settles during warm-up).
     var number = Double(weight.getData()?.first ?? initial)
     if let raw = attrValue(attributes, "@min") {
       guard let lo = Double(raw) else { throw LispError.invalidArgument("learn \(name): @min must be a number") }

@@ -271,6 +271,70 @@ final class EffectTrainerTests: DGenTestCase {
     XCTAssertEqual(try learned("o"), oTrue, accuracy: 0.01)
   }
 
+  /// --population trains independent starts side by side: each start's saved
+  /// values match a run of that start alone (with its sign in the patch, where a
+  /// population keeps it in polarity.json), on the same fixed snippets.
+  func testPopulationTrainsEachStartAsItsOwnRun() throws {
+    let sr = 8000, n = sr * 10
+    var rng = LCG(state: 11)
+    let x = (0..<n).map { _ in rng.uniform(-0.5, 0.5) }
+    var y = [Float](repeating: 0, count: n)
+    var s: Float = 0
+    for i in 0..<n {  // an inverting one-pole high-pass
+      let v = (x[i] - s) * 0.05, lp = v + s
+      s = lp + v
+      y[i] = -0.4 * (x[i] - lp)
+    }
+    try MiniWav.write(url: dir.appendingPathComponent("in.wav"), samples: x, sampleRate: sr)
+    try MiniWav.write(url: dir.appendingPathComponent("out.wav"), samples: y, sampleRate: sr)
+    setenv("DGEN_GRADCHECK", "1", 1)  // the same snippets every step, in every run
+    defer { unsetenv("DGEN_GRADCHECK") }
+
+    func run(_ name: String, sign: String, lg: [Float]) throws -> (lg: [Float], o: [Float], dir: URL) {
+      let runDir = dir.appendingPathComponent(name, isDirectory: true)
+      try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+      try """
+        (make-history s)
+        (def v (* (- (in 1) (read-history s)) (exp (learn "lg" -1.5))))
+        (def lp (+ v (read-history s)))
+        (write-history s (+ lp v))
+        (out (* \(sign) (* (exp (learn "o" 0)) (- (in 1) lp))) 1)
+        """.write(to: runDir.appendingPathComponent("fx.lisp"), atomically: true, encoding: .utf8)
+      try writeTensorJSON([lg.count], lg, to: runDir.appendingPathComponent("lg.json"))
+      var o = TrainEffectCommand.Options()
+      o.patch = runDir.appendingPathComponent("fx.lisp").path
+      o.input = dir.appendingPathComponent("in.wav").path
+      o.target = dir.appendingPathComponent("out.wav").path
+      o.frames = 512
+      o.warm = 64
+      o.batch = 4
+      o.steps = 20
+      o.lr = 0.05
+      o.evalEvery = 5
+      o.initGain = "o"
+      o.population = lg.count
+      _ = try TrainEffectCommand.train(o)
+      func saved(_ file: String) throws -> [Float] {
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: runDir.appendingPathComponent(file))) as! [String: Any]
+        return (json["data"] as! [NSNumber]).map(\.floatValue)
+      }
+      return (try saved("lg.json"), try saved("o.json"), runDir)
+    }
+
+    let starts: [Float] = [-1.5, -3.0, -0.5]
+    let population = try run("population", sign: "1", lg: starts)
+    let polarity = try JSONSerialization.jsonObject(
+      with: Data(contentsOf: population.dir.appendingPathComponent("polarity.json"))) as! [NSNumber]
+    XCTAssertEqual(polarity.map(\.intValue), [-1, -1, -1])
+    XCTAssertNotEqual(population.lg[0], population.lg[1], "the starts must stay distinct")
+    XCTAssertGreaterThan(zip(population.lg, starts).map { abs($0 - $1) }.max() ?? 0, 0.01, "the starts must train")
+    for (k, lg) in starts.enumerated() {
+      let alone = try run("start\(k)", sign: "-1", lg: [lg])
+      XCTAssertEqual(population.lg[k], alone.lg[0], accuracy: 1e-4, "start \(k) lg")
+      XCTAssertEqual(population.o[k], alone.o[0], accuracy: 1e-4, "start \(k) output gain")
+    }
+  }
+
   /// WeightFiles cache must still enforce shape mismatches when a patch changes
   /// size while pointing at an existing file, and invalidate on rewrite.
   func testWeightFileCacheChecksShapeAndInvalidation() throws {

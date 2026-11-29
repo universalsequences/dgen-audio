@@ -15,20 +15,36 @@ extension LispEvaluator {
   /// A learnable weight tensor stored as a JSON tensor file beside the patch
   /// (shared by `lstm` and `fir`). Under a trainer it is a parameter leaf
   /// initialized from the file when present, else from `initial()`; compiling
-  /// loads the file as constant data.
+  /// loads the file as constant data. A `perStart` scalar under a population
+  /// trainer holds one value per start (its file too; a one-value file seeds
+  /// every start) and comes back one per row (see `DatasetContext.population`).
   func learnableWeight(
     _ full: String, file: String, shape: [Int], form: String, lrScale: Float = 1,
-    initial: () -> [Float]?
+    perStart: Bool = false, initial: () -> [Float]?
   ) throws -> Tensor {
+    let starts = perStart ? dataset?.population ?? 1 : 1
+    let shape = starts > 1 ? [starts] : shape
     let url = URL(fileURLWithPath: file, relativeTo: sourceDirectory).standardizedFileURL
     let fileData = try WeightFiles.load(url, expectedShape: shape) {
-      try loadTensorData(file: file, expectedShape: shape)
+      do {
+        return try loadTensorData(file: file, expectedShape: shape)
+      } catch where starts > 1 {
+        guard let one = try? loadTensorData(file: file, expectedShape: [1]) else { throw error }
+        return Array(repeating: one[0], count: starts)
+      }
     }
     if !learnableTensors.contains(where: { $0.name == full }) {
       learnableTensors.append(LearnableTensorInfo(
-        name: full, shape: shape, file: file, initKind: "file", lrScale: lrScale))
+        name: full, shape: shape, file: file, initKind: "file", lrScale: lrScale, perStart: perStart))
     }
     if let dataset {
+      if starts > 1 {
+        guard let perRow = dataset.populationLearnable else {
+          throw LispError.invalidArgument("\(form) \(full): this trainer has no population support")
+        }
+        let values = fileData ?? initial().map { $0.count == 1 ? Array(repeating: $0[0], count: starts) : $0 }
+        return try perRow(full, values ?? Array(repeating: 0, count: starts))
+      }
       let leaf = try dataset.learnable(full, shape, fileData ?? initial(), "file")
       guard leaf.shape == shape else {
         throw LispError.invalidArgument("\(form) \(full): trainer supplied \(leaf.shape), expected \(shape)")
