@@ -154,16 +154,23 @@ extension Graph {
     // consumer, but no backward ever reads that carry, so it is skipped.
     // Sorted: this allocates carry cells and nodes, so dictionary order would
     // give the same graph different ids/kernels per build (cache misses).
+    // Several reads of one cell (the same state used in separate expressions)
+    // each hold part of the carry: their gradients are summed into one write,
+    // since a write per read would keep only the last.
+    var readGrads: [CellID: NodeID] = [:]
     for nodeId in nodes.keys.sorted() {
       guard let node = nodes[nodeId] else { continue }
       if case .historyRead(let cellId) = node.op, relevantHistoryCells.contains(cellId),
         let gradNodeId = grads[nodeId]
       {
-        let carryCell = getGradCarryCell(for: cellId)
-        let zero = n(.seq, [gradNodeId, n(.constant(0.0), [])])
-        let writeNode = n(.memoryWrite(carryCell), [zero, gradNodeId])
-        addGradientSideEffect(writeNode)
+        readGrads[cellId] = readGrads[cellId].map { n(.add, [$0, gradNodeId]) } ?? gradNodeId
       }
+    }
+    for (cellId, gradNodeId) in readGrads.sorted(by: { $0.key < $1.key }) {
+      let carryCell = getGradCarryCell(for: cellId)
+      let zero = n(.seq, [gradNodeId, n(.constant(0.0), [])])
+      let writeNode = n(.memoryWrite(carryCell), [zero, gradNodeId])
+      addGradientSideEffect(writeNode)
     }
 
     // Prune pure backward nodes that cannot reach any target gradient or side effect
@@ -920,8 +927,12 @@ extension LazyOp {
       let carryCell = g.getGradCarryCell(for: cellId)
       // Use seq to order the carry read AFTER gradOutput, ensuring the memoryRead
       // node is a backward node (nodeId > lastForwardNodeId) and stays in the
-      // BPTT block alongside other backward ops.
-      let zero = g.n(.seq, [gradOutput, g.n(.constant(0.0), [])])
+      // BPTT block alongside other backward ops. It is also sequenced after the
+      // write itself, so it varies per frame even when gradOutput does not (a
+      // statement-form write's zero seed): a frame-invariant carry read would be
+      // hoisted out of the reverse-time loop and read the carry only once.
+      let anchored = g.n(.seq, [node.id, gradOutput])
+      let zero = g.n(.seq, [anchored, g.n(.constant(0.0), [])])
       // Read gradient from carry cell (from future timestep)
       let carryGrad = g.n(.memoryRead(carryCell), [zero])
       // Pass through downstream gradient + temporal carry
