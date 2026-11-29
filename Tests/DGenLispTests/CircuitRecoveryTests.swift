@@ -270,7 +270,7 @@ final class CircuitRecoveryTests: DGenTestCase {
     let exact = try train(Self.netlist(learned: ["Rp": truth.Rp]), steps: 1)
     XCTAssertLessThan(exact.initial, 1e-5, "netlist at the true values")
     for name in ["lRp"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(name).json")) }
-    let log = try train(Self.netlist(learned: ["Rp": truth.Rp * 1.5, "Rk": truth.Rk * 0.6]), steps: 100)
+    let log = try train(Self.netlist(learned: ["Rp": truth.Rp * 1.5, "Rk": truth.Rk * 0.6]), steps: 200)
     XCTAssertLessThan(log.best, 0.1 * log.initial, "held-out ESR \(log.initial) -> \(log.best)")
     XCTAssertEqual(try learned("Rp") / truth.Rp, 1, accuracy: 0.03)
     XCTAssertEqual(try learned("Rk") / truth.Rk, 1, accuracy: 0.03)

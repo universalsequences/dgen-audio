@@ -311,26 +311,30 @@ the measured frequency response than from a generic one.
 
 A netlist compiled to a differentiable per-sample simulation. Parts are
 `resistor`, `capacitor` (`:method euler` for a stiff branch the trapezoid
-rule rings on), `diode` (`:is`, `:nvt`), `triode` (Dempwolf-Zoelzer model
-with grid current: `:g :c :mu :gamma :gg :cg :xi :ig0`), `opamp` (`(opamp
-NAME PLUS MINUS OUT)`, a slew-limited macromodel: `:sr :gbw :vmax`) and
-`supply` (a fixed node voltage); nodes are names, `gnd` is ground, `:input` (default
-`in`) is the node driven by INPUT, and `:output` is a node or a pair `(A B)`.
-Every value is an expression, so `(learn ...)` makes a component value
-trainable with `train-effect`.
+rule rings on), `diode` (`:is`, `:nvt`), `bjt` (`(bjt NAME BASE COLLECTOR
+EMITTER)`, Ebers-Moll: `:type npn|pnp :is :bf :br :vt`), `triode`
+(Dempwolf-Zoelzer model with grid current: `:g :c :mu :gamma :gg :cg :xi
+:ig0`), `opamp` (`(opamp NAME PLUS MINUS OUT)`, a slew-limited macromodel:
+`:sr :gbw :vmax`) and `supply` (a fixed node voltage); nodes are names,
+`gnd` is ground, `:input` (default `in`) is the node driven by INPUT, and
+`:output` is a node or a pair `(A B)`. Every value is an expression, so
+`(learn ...)` makes a component value trainable with `train-effect`.
 
-Each sample: capacitors become trapezoidal companions; the nodes no
-nonlinear device touches are eliminated (the reduction depends only on
-component values, so it is computed once, not per sample); Newton iterates
-on the device nodes under `detach` from the previous sample's solution
-(`:iterations`, default 8; diode nodes take SPICE-style limited steps and
-their exponential continues linearly past 40 nVt, an op-amp output starts from
-its integrator's prediction), and one corrected step with the Jacobian detached
-carries the exact implicit-function gradient into every value. States start
-at the DC operating point, solved numerically from the values' current
-numbers (literals, arithmetic, `learn`). Component values heard only as
-products (R and C of one time constant, or every impedance scaled together)
-are not individually identifiable from audio: fix one reference value.
+Each sample (the DK method): capacitors become trapezoidal companions; the
+linear network is solved for the nonlinear devices' port voltages (diode
+Vak, transistor Vbe/Vbc, triode Vgk/Vak, op-amp V+ - V-) as u = p - K f(u),
+where K depends only on component values, so it is computed once, not per
+sample; Newton runs on those few ports under `detach` from the previous
+sample's solution (`:iterations`, default 12), with SPICE's logarithmic
+junction limiting and the exponential continued linearly past 30 nVt; one
+corrected step with the Jacobian detached then carries the exact
+implicit-function gradient into every value. An op-amp output is a stiff
+Norton source following its integrator. States start at the DC operating
+point, solved numerically from the values' first numbers (literals,
+arithmetic, `learn`) and kept for the circuit, so training does not
+recompile every step. Component values heard only as products (R and C of
+one time constant, or every impedance scaled together) are not individually
+identifiable from audio: fix one reference value.
 
 ### `(detach x)` and implicit solves
 

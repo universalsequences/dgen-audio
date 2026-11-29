@@ -10,18 +10,23 @@ import Foundation
 //   (capacitor NAME A B FARADS [:method trapezoid|euler])
 //   (diode     NAME ANODE CATHODE [:is AMPS] [:nvt VOLTS])
 //   (triode    NAME GRID PLATE CATHODE [:mu .. :gamma .. :c .. :g .. :gg .. :cg .. :xi .. :ig0 ..])
+//   (bjt       NAME BASE COLLECTOR EMITTER [:type npn|pnp :is :bf :br :vt])  Ebers-Moll
 //   (opamp     NAME PLUS MINUS OUT [:sr V/s :gbw Hz :vmax V])  slew-limited macromodel
 //   (supply    NODE VOLTS)
 //
 // Nodes are names; `gnd` is ground and the input node (default `in`) is driven
 // by INPUT. Values are expressions, so `(learn ...)` makes a component value a
-// trainable parameter. Each sample solves the nodal equations: capacitors are
-// trapezoidal companions (a conductance 2C/T plus a history source), nonlinear
-// devices are linearized by Newton steps run under `detach` from the previous
-// sample's solution, and one final corrected step x - J^-1 F(x) with J detached
-// carries the exact implicit-function gradient into every value. States start
-// at the DC operating point, solved numerically at evaluation time from the
-// values' current numbers (literals, arithmetic, learn).
+// trainable parameter. Each sample: capacitors are trapezoidal companions (a
+// conductance 2C/T plus a history source); the linear network is solved once
+// for the nonlinear devices' port voltages (diode Vak, transistor Vbe/Vbc,
+// triode Vgk/Vak, op-amp V+ - V-), u = p - K f(u), where K depends only on
+// component values (the DK method); Newton runs on those few ports under
+// `detach` from the previous sample's solution, with SPICE's logarithmic
+// junction limiting, and one final corrected step with the Jacobian detached
+// carries the exact implicit-function gradient into every value. An op-amp
+// output is a stiff Norton source following its slew-limited integrator.
+// States start at the DC operating point, solved numerically at evaluation
+// time from the values' current numbers (literals, arithmetic, learn).
 
 /// Arithmetic the circuit equations are written in: plain numbers for the DC
 /// operating point, graph values for the per-sample simulation.
@@ -38,6 +43,8 @@ protocol CircuitAlgebra {
   func min(_ a: V, _ b: Double) throws -> V
   func max(_ a: V, _ b: Double) throws -> V
   func tanh(_ a: V) throws -> V
+  /// 1 where a > b, else 0.
+  func gt(_ a: V, _ b: V) throws -> V
 }
 
 extension CircuitAlgebra {
@@ -64,6 +71,7 @@ struct NumericAlgebra: CircuitAlgebra {
   func min(_ a: Double, _ b: Double) -> Double { Swift.min(a, b) }
   func max(_ a: Double, _ b: Double) -> Double { Swift.max(a, b) }
   func tanh(_ a: Double) -> Double { Foundation.tanh(a) }
+  func gt(_ a: Double, _ b: Double) -> Double { a > b ? 1 : 0 }
 }
 
 struct GraphAlgebra: CircuitAlgebra {
@@ -79,6 +87,7 @@ struct GraphAlgebra: CircuitAlgebra {
   func min(_ a: EvalResult, _ b: Double) throws -> EvalResult { try ev.applyBinaryOp(a, .float(Float(b)), op: "min") }
   func max(_ a: EvalResult, _ b: Double) throws -> EvalResult { try ev.applyBinaryOp(a, .float(Float(b)), op: "max") }
   func tanh(_ a: EvalResult) throws -> EvalResult { try ev.applyUnaryMath(a, fn: "tanh") }
+  func gt(_ a: EvalResult, _ b: EvalResult) throws -> EvalResult { try ev.applyBinaryOp(a, b, op: "gt") }
   func detach(_ a: EvalResult) -> EvalResult {
     switch a {
     case .signal(let x): return .signal(x.detach())
@@ -91,7 +100,7 @@ struct GraphAlgebra: CircuitAlgebra {
 
 /// A parsed netlist.
 struct Netlist {
-  enum Kind { case resistor, capacitor, diode, triode, opamp }
+  enum Kind { case resistor, capacitor, diode, triode, opamp, bjt }
   struct Part {
     let kind: Kind
     let name: String
@@ -102,9 +111,11 @@ struct Netlist {
   var supplies: [(node: String, value: ASTNode)] = []
   var inputNode = "in"
   var output: [String] = []
-  var iterations = 8
+  var iterations = 12
   /// Capacitors integrated by backward Euler (stiff branches the trapezoid rings on).
   var eulerCapacitors: Set<String> = []
+  /// Transistors declared :type pnp.
+  var pnp: Set<String> = []
 
   /// Nodes solved for each sample: every node except ground, supplies and the input.
   var unknowns: [String] {
@@ -120,13 +131,18 @@ struct Netlist {
     "gg": 6.177e-4, "cg": 9.901, "xi": 1.314, "ig0": 8.025e-8,
   ]
   static let diodeDefaults: [String: Double] = ["is": 2.52e-9, "nvt": 1.752 * 25.85e-3]
+  /// Ebers-Moll transport model (NPN; :type pnp flips every junction).
+  static let bjtDefaults: [String: Double] = ["is": 1e-14, "bf": 100, "br": 1, "vt": 25.85e-3]
   /// Slew-limited op-amp macromodel: dVo/dt = SR tanh((V+ - V-) / (SR / 2 pi GBW)), |Vo| <= vmax.
   static let opampDefaults: [String: Double] = ["sr": 0.3e6, "gbw": 1e6, "vmax": 3.5]
 }
 
-/// One sample's nodal equations in algebra `A`: F(x) = A x - s + I(x), where
-/// A and s hold the linear parts (resistors, capacitor companions, fixed node
-/// voltages) and I the currents of the nonlinear devices.
+/// One sample's circuit equations in algebra `A`, in port coordinates.
+///
+/// Linear network: A v = s - D f, with A, s from resistors, capacitor companions
+/// and fixed node voltages, and D the injection of each device port current f
+/// into the nodes. Device ports are linear in the node voltages: u = C v + c.
+/// So u = p - K f(u), with p = C A^-1 s + c and K = C A^-1 D.
 struct CircuitEquations<A: CircuitAlgebra> {
   let alg: A
   let net: Netlist
@@ -142,28 +158,58 @@ struct CircuitEquations<A: CircuitAlgebra> {
   /// Sample period, for the op-amp integrators.
   var period = 0.0
   let gmin = 1e-12
+  /// Norton conductance of an op-amp output (siemens).
+  let gOut = 1e3
 
-  /// Output nodes of op-amps: their equation is the op-amp's, not current balance.
-  var opampOutputs: Set<Int> {
-    Set(net.parts.filter { $0.kind == .opamp }.compactMap { index[$0.nodes[2]] })
+  /// A device port: its voltage from node voltages, how its current enters the
+  /// nodes, and (for a junction) the diode law constants used for limiting.
+  struct Port {
+    let part: Int
+    let terms: [(node: String, coef: Double)]
+    let injection: [(node: String, coef: A.V)]
+    let junction: (nvt: A.V, isat: A.V)?
   }
 
-  /// Unknown nodes a nonlinear device touches: the only ones Newton iterates on.
-  var deviceNodes: [Int] {
-    var out: [Int] = []
-    for p in net.parts where p.kind == .diode || p.kind == .triode || p.kind == .opamp {
-      for n in p.nodes { if let i = index[n], !out.contains(i) { out.append(i) } }
+  func v(_ part: Netlist.Part, _ key: String) -> A.V { values["\(part.name).\(key)"]! }
+
+  func ports() throws -> [Port] {
+    var out: [Port] = []
+    for (i, p) in net.parts.enumerated() {
+      switch p.kind {
+      case .resistor, .capacitor:
+        continue
+      case .diode:
+        let a = p.nodes[0], k = p.nodes[1]
+        out.append(Port(part: i, terms: [(a, 1), (k, -1)], injection: [(a, alg.c(1)), (k, alg.c(-1))],
+                        junction: (v(p, "nvt"), v(p, "is"))))
+      case .bjt:
+        let b = p.nodes[0], c = p.nodes[1], e = p.nodes[2]
+        let sg = net.pnp.contains(p.name) ? -1.0 : 1.0
+        let bf = v(p, "bf"), br = v(p, "br"), s = alg.c(sg)
+        // If (Vbe): leaves c, (1/Bf) leaves b, (1 + 1/Bf) enters e.
+        let invBf = try alg.div(alg.c(1), bf), invBr = try alg.div(alg.c(1), br)
+        out.append(Port(part: i, terms: [(b, sg), (e, -sg)],
+                        injection: [(c, s), (b, try alg.mul(s, invBf)), (e, try alg.neg(alg.mul(s, alg.add(alg.c(1), invBf))))],
+                        junction: (v(p, "vt"), v(p, "is"))))
+        // Ir (Vbc): (1 + 1/Br) enters c, (1/Br) leaves b, leaves e.
+        out.append(Port(part: i, terms: [(b, sg), (c, -sg)],
+                        injection: [(c, try alg.neg(alg.mul(s, alg.add(alg.c(1), invBr)))), (b, try alg.mul(s, invBr)), (e, s)],
+                        junction: (v(p, "vt"), v(p, "is"))))
+      case .triode:
+        let g = p.nodes[0], pl = p.nodes[1], k = p.nodes[2]
+        // Ik (Vgk, Vak): leaves the plate, enters the cathode. Ig (Vgk): leaves the grid, enters the plate side.
+        out.append(Port(part: i, terms: [(g, 1), (k, -1)], injection: [(pl, alg.c(1)), (k, alg.c(-1))], junction: nil))
+        out.append(Port(part: i, terms: [(pl, 1), (k, -1)], injection: [(pl, alg.c(-1)), (g, alg.c(1))], junction: nil))
+      case .opamp:
+        // V+ - V-; its current is the Norton source -gOut target leaving the output node.
+        out.append(Port(part: i, terms: [(p.nodes[0], 1), (p.nodes[1], -1)], injection: [(p.nodes[2], alg.c(1))], junction: nil))
+      }
     }
-    return out.sorted()
+    return out
   }
 
-  func voltage(_ node: String, _ x: [Int: A.V]) -> A.V {
-    if let i = index[node] { return x[i] ?? alg.c(0) }
-    return fixed[node] ?? alg.c(0)
-  }
-
-  private func accumulate(_ slot: inout A.V?, _ v: A.V) throws {
-    slot = try slot.map { try alg.add($0, v) } ?? v
+  private func accumulate(_ slot: inout A.V?, _ x: A.V) throws {
+    slot = try slot.map { try alg.add($0, x) } ?? x
   }
 
   /// The linear system: A (sparse, nil = 0) and the source vector s.
@@ -178,7 +224,7 @@ struct CircuitEquations<A: CircuitAlgebra> {
         guard let i = index[u] else { continue }
         try accumulate(&a[i][i], g)
         if let j = index[w] { try accumulate(&a[i][j], alg.neg(g)) }
-        else { try accumulate(&s[i], alg.mul(g, voltage(w, [:]))) }
+        else { try accumulate(&s[i], alg.mul(g, fixed[w] ?? alg.c(0))) }
       }
       if let h {
         if let i = index[p] { try accumulate(&s[i], h) }
@@ -188,90 +234,76 @@ struct CircuitEquations<A: CircuitAlgebra> {
     for p in net.parts {
       switch p.kind {
       case .resistor:
-        try stamp(p.nodes[0], p.nodes[1], alg.div(alg.c(1), values["\(p.name).value"]!))
+        try stamp(p.nodes[0], p.nodes[1], alg.div(alg.c(1), v(p, "value")))
       case .capacitor:
         guard let comp = companions?[p.name] else { continue }  // open at DC
         try stamp(p.nodes[0], p.nodes[1], comp.g, inject: comp.h)
-      case .diode, .triode, .opamp:
+      case .opamp:
+        try stamp(p.nodes[2], "gnd", alg.c(gOut))
+      case .diode, .triode, .bjt:
         continue
       }
-    }
-    // An op-amp output's row is the op-amp equation (devices()), not current balance.
-    for o in opampOutputs {
-      a[o] = Array(repeating: nil, count: n)
-      s[o] = nil
     }
     return (a, s.map { $0 ?? alg.c(0) })
   }
 
-  /// Device currents leaving each unknown node, and their Jacobian, at x.
-  func devices(_ x: [Int: A.V], jacobian: Bool) throws -> (f: [Int: A.V], j: [Int: [Int: A.V]]) {
-    var f: [Int: A.V] = [:]
-    var j: [Int: [Int: A.V]] = [:]
-    func addF(_ node: String, _ v: A.V) throws {
-      guard let i = index[node] else { return }
-      f[i] = try f[i].map { try alg.add($0, v) } ?? v
-    }
-    func addJ(_ row: String, _ col: String, _ v: A.V) throws {
-      guard jacobian, let r = index[row], let c = index[col] else { return }
-      j[r, default: [:]][c] = try j[r]?[c].map { try alg.add($0, v) } ?? v
-    }
-    for p in net.parts {
+  /// Device currents f(u) for every port and their Jacobian df/du (block diagonal per device).
+  func currents(_ ports: [Port], _ u: [A.V], jacobian: Bool) throws -> (f: [A.V], df: [[A.V?]]) {
+    let n = ports.count
+    var f = Array(repeating: alg.c(0), count: n)
+    var df: [[A.V?]] = Array(repeating: Array(repeating: nil, count: n), count: n)
+    var k = 0
+    while k < n {
+      let p = net.parts[ports[k].part]
       switch p.kind {
-      case .resistor, .capacitor:
-        continue
-      case .opamp:
-        let out = p.nodes[2]
-        let (target, inside, dTarget) = try opampTarget(p, x)
-        // The output follows the integrator, clamped to the rails.
-        try addF(out, alg.sub(voltage(out, x), clampRails(target, values["\(p.name).vmax"]!)))
-        if jacobian {
-          let d = try alg.mul(inside, dTarget)
-          try addJ(out, out, alg.c(1))
-          try addJ(out, p.nodes[0], alg.neg(d))
-          try addJ(out, p.nodes[1], d)
-        }
       case .diode:
-        let a = p.nodes[0], k = p.nodes[1]
-        let isat = values["\(p.name).is"]!, nvt = values["\(p.name).nvt"]!
-        // exp continued linearly past u = 40 (as SPICE does): a capped exponential
-        // goes flat, and Newton then stalls at an impossible junction voltage.
-        let u = try alg.div(alg.sub(voltage(a, x), voltage(k, x)), nvt)
-        let eu = try alg.exp(alg.min(u, 40))
-        let e = try alg.mul(eu, alg.add(alg.c(1), alg.max(alg.sub(u, alg.c(40)), 0)))
-        let i = try alg.mul(isat, alg.sub(e, alg.c(1))), g = try alg.div(alg.mul(isat, eu), nvt)
-        try addF(a, i); try addF(k, alg.neg(i))
-        try addJ(a, a, g); try addJ(k, k, g); try addJ(a, k, alg.neg(g)); try addJ(k, a, alg.neg(g))
+        let (e, eu) = try expLinear(alg.div(u[k], v(p, "nvt")))
+        f[k] = try alg.mul(v(p, "is"), alg.sub(e, alg.c(1)))
+        if jacobian { df[k][k] = try alg.div(alg.mul(v(p, "is"), eu), v(p, "nvt")) }
+        k += 1
+      case .bjt:
+        for j in 0..<2 {
+          let (e, eu) = try expLinear(alg.div(u[k + j], v(p, "vt")))
+          f[k + j] = try alg.mul(v(p, "is"), alg.sub(e, alg.c(1)))
+          if jacobian { df[k + j][k + j] = try alg.div(alg.mul(v(p, "is"), eu), v(p, "vt")) }
+        }
+        k += 2
       case .triode:
-        let gNode = p.nodes[0], pNode = p.nodes[1], kNode = p.nodes[2]
-        func t(_ key: String) -> A.V { values["\(p.name).\(key)"]! }
-        let vk = voltage(kNode, x)
-        let vgk = try alg.sub(voltage(gNode, x), vk)
-        let vak = try alg.sub(voltage(pNode, x), vk)
-        // Plate (cathode) current: Ik = G (softplus(C (Vak/mu + Vgk)) / C)^gamma
+        func t(_ key: String) -> A.V { v(p, key) }
+        let vgk = u[k], vak = u[k + 1]
+        // Ik = G (softplus(C (Vak/mu + Vgk)) / C)^gamma; Ig = Gg (softplus(Cg Vgk) / Cg)^xi + Ig0
         let z = try alg.mul(t("c"), alg.add(alg.div(vak, t("mu")), vgk))
         let l = try alg.div(alg.softplus(z), t("c"))
-        let ik = try alg.mul(t("g"), alg.pow(l, t("gamma")))
-        // Grid current: Ig = Gg (softplus(Cg Vgk) / Cg)^xi + Ig0
+        f[k] = try alg.mul(t("g"), alg.pow(l, t("gamma")))
         let zq = try alg.mul(t("cg"), vgk)
         let lq = try alg.div(alg.softplus(zq), t("cg"))
-        let ig = try alg.add(alg.mul(t("gg"), alg.pow(lq, t("xi"))), t("ig0"))
-        try addF(pNode, alg.sub(ik, ig)); try addF(gNode, ig); try addF(kNode, alg.neg(ik))
+        f[k + 1] = try alg.add(alg.mul(t("gg"), alg.pow(lq, t("xi"))), t("ig0"))
         if jacobian {
-          let dikG = try alg.mul(alg.mul(alg.mul(t("g"), t("gamma")), alg.pow(l, alg.sub(t("gamma"), alg.c(1)))), alg.sigmoid(z))
-          let dikA = try alg.div(dikG, t("mu"))
-          let digG = try alg.mul(alg.mul(alg.mul(t("gg"), t("xi")), alg.pow(lq, alg.sub(t("xi"), alg.c(1)))), alg.sigmoid(zq))
-          // d/d(node voltages): Vgk = Vg - Vk, Vak = Vp - Vk
-          let diaG = try alg.sub(dikG, digG), diaA = dikA
-          try addJ(pNode, gNode, diaG); try addJ(pNode, pNode, diaA)
-          try addJ(pNode, kNode, alg.neg(alg.add(diaG, diaA)))
-          try addJ(gNode, gNode, digG); try addJ(gNode, kNode, alg.neg(digG))
-          try addJ(kNode, gNode, alg.neg(dikG)); try addJ(kNode, pNode, alg.neg(dikA))
-          try addJ(kNode, kNode, alg.add(dikG, dikA))
+          let dG = try alg.mul(alg.mul(alg.mul(t("g"), t("gamma")), alg.pow(l, alg.sub(t("gamma"), alg.c(1)))), alg.sigmoid(z))
+          df[k][k] = dG
+          df[k][k + 1] = try alg.div(dG, t("mu"))
+          df[k + 1][k] = try alg.mul(alg.mul(alg.mul(t("gg"), t("xi")), alg.pow(lq, alg.sub(t("xi"), alg.c(1)))), alg.sigmoid(zq))
         }
+        k += 2
+      case .opamp:
+        let (target, inside, dTarget) = try opampTarget(p, u[k])
+        f[k] = try alg.neg(alg.mul(alg.c(gOut), clampRails(target, v(p, "vmax"))))
+        if jacobian { df[k][k] = try alg.neg(alg.mul(alg.c(gOut), alg.mul(inside, dTarget))) }
+        k += 1
+      case .resistor, .capacitor:
+        k += 1
       }
     }
-    return (f, j)
+    return (f, df)
+  }
+
+  /// (exp(u), d exp(u)/du) with the exponential continued linearly past u = 30,
+  /// as SPICE does (past 40): a capped exponential goes flat and Newton stalls.
+  /// 30 keeps junction conductances inside float32 range on the GPU; converged
+  /// solutions sit far below either limit.
+  func expLinear(_ u: A.V) throws -> (e: A.V, de: A.V) {
+    let eu = try alg.exp(alg.min(u, 30))
+    return (try alg.mul(eu, alg.add(alg.c(1), alg.max(alg.sub(u, alg.c(30)), 0))), eu)
   }
 
   /// clamp(t, -m, m) = (|t + m| - |t - m|) / 2.
@@ -283,11 +315,10 @@ struct CircuitEquations<A: CircuitAlgebra> {
   /// d target / d(V+ - V-). Trapezoid: vo = vo_prev + T/2 (SR th + dvo_prev),
   /// th = tanh((V+ - V-) / Vlin), Vlin = SR / (2 pi GBW). At DC (no state) the
   /// output is vmax th: the open-loop gain until the rails.
-  func opampTarget(_ p: Netlist.Part, _ x: [Int: A.V]) throws -> (target: A.V, inside: A.V, dTarget: A.V) {
-    func o(_ key: String) -> A.V { values["\(p.name).\(key)"]! }
-    let sr = o("sr"), vmax = o("vmax")
-    let vlin = try alg.div(sr, alg.mul(alg.c(2 * Double.pi), o("gbw")))
-    let th = try alg.tanh(alg.div(alg.sub(voltage(p.nodes[0], x), voltage(p.nodes[1], x)), vlin))
+  func opampTarget(_ p: Netlist.Part, _ vd: A.V) throws -> (target: A.V, inside: A.V, dTarget: A.V) {
+    let sr = v(p, "sr"), vmax = v(p, "vmax")
+    let vlin = try alg.div(sr, alg.mul(alg.c(2 * Double.pi), v(p, "gbw")))
+    let th = try alg.tanh(alg.div(vd, vlin))
     let dth = try alg.div(alg.sub(alg.c(1), alg.mul(th, th)), vlin)
     let target: A.V, dTarget: A.V
     if let st = opampStates?[p.name] {
@@ -298,25 +329,22 @@ struct CircuitEquations<A: CircuitAlgebra> {
       target = try alg.mul(vmax, th)
       dTarget = try alg.mul(vmax, dth)
     }
-    // 1 when |target| < vmax: (sign(vmax - |t|) + 1) / 2 written with abs.
-    let margin = try alg.sub(vmax, alg.abs(target))
-    let inside = try alg.div(alg.add(margin, alg.abs(margin)), alg.add(alg.mul(alg.c(2), alg.abs(margin)), alg.c(1e-30)))
+    let inside = try alg.gt(vmax, alg.abs(target))
     return (target, inside, dTarget)
   }
 
   /// The op-amp output slope after a solved sample: SR th inside the rails, 0 on a rail.
-  func opampSlope(_ p: Netlist.Part, _ x: [Int: A.V]) throws -> A.V {
-    let (_, inside, _) = try opampTarget(p, x)
-    let sr = values["\(p.name).sr"]!
-    let vlin = try alg.div(sr, alg.mul(alg.c(2 * Double.pi), values["\(p.name).gbw"]!))
-    let th = try alg.tanh(alg.div(alg.sub(voltage(p.nodes[0], x), voltage(p.nodes[1], x)), vlin))
-    return try alg.mul(inside, alg.mul(sr, th))
+  func opampSlope(_ p: Netlist.Part, _ vd: A.V) throws -> A.V {
+    let (_, inside, _) = try opampTarget(p, vd)
+    let sr = v(p, "sr")
+    let vlin = try alg.div(sr, alg.mul(alg.c(2 * Double.pi), v(p, "gbw")))
+    return try alg.mul(inside, alg.mul(sr, alg.tanh(alg.div(vd, vlin))))
   }
 
   /// Solves M X = B for several right-hand sides by Gaussian elimination without
-  /// pivoting (these nodal matrices have dominant positive diagonals), skipping
-  /// zero entries. Multipliers that depend only on component values are the
-  /// same graph nodes for every right-hand side, so they are computed once.
+  /// pivoting (these matrices have dominant diagonals), skipping zero entries.
+  /// Multipliers that depend only on component values are the same graph nodes
+  /// for every right-hand side, so they are computed once.
   func solve(_ mIn: [[A.V?]], _ bIn: [[A.V]]) throws -> [[A.V]] {
     var m = mIn, b = bIn
     let n = m.count
@@ -328,8 +356,8 @@ struct CircuitEquations<A: CircuitAlgebra> {
         guard let a = m[i][k] else { continue }
         let f = try alg.div(a, pivot)
         for c in (k + 1)..<n {
-          guard let v = m[k][c] else { continue }
-          let term = try alg.mul(f, v)
+          guard let x = m[k][c] else { continue }
+          let term = try alg.mul(f, x)
           m[i][c] = try m[i][c].map { try alg.sub($0, term) } ?? alg.neg(term)
         }
         for r in b.indices { b[r][i] = try alg.sub(b[r][i], alg.mul(f, b[r][k])) }
@@ -347,97 +375,119 @@ struct CircuitEquations<A: CircuitAlgebra> {
     }
   }
 
-  /// The linear nodes eliminated: x_L = p - M x_N, and the reduced device-node
-  /// system K x_N - q + I(x_N) = 0. M and K depend only on component values.
-  struct Reduced {
-    let nodes: [Int]  // device nodes N
-    let others: [Int]  // linear nodes L
-    let k: [[A.V?]]
-    let q: [A.V]
+  /// The linear network solved for the ports: v = V0 - Vf f, u = p - K f.
+  struct Network {
+    let ports: [Port]
+    let v0: [A.V]  // node voltages with no device current
+    let vf: [[A.V]]  // vf[k][n]: node n per unit current of port k
     let p: [A.V]
-    let m: [[A.V]]  // m[c][r]: column c (device node) of M, row r (linear node)
+    let k: [[A.V]]  // k[r][c]
   }
 
-  func reduce() throws -> Reduced {
+  func network() throws -> Network {
+    let ports = try ports()
     let (a, s) = try linear()
-    let nN = deviceNodes, nL = (0..<index.count).filter { !nN.contains($0) }
-    let aLL = nL.map { r in nL.map { c in a[r][c] } }
-    // Right-hand sides: the columns of A_LN, then s_L.
-    var rhs = nN.map { c in nL.map { r in a[r][c] ?? alg.c(0) } }
-    rhs.append(nL.map { s[$0] })
-    let sol = nL.isEmpty ? rhs.map { _ in [A.V]() } : try solve(aLL, rhs)
-    let mCols = Array(sol.dropLast()), p = sol.last!
-    var k: [[A.V?]] = nN.map { r in nN.map { c in a[r][c] } }
-    var q: [A.V] = nN.map { s[$0] }
-    for (ri, r) in nN.enumerated() {
-      for (li, l) in nL.enumerated() {
-        guard let anl = a[r][l] else { continue }
-        for ci in nN.indices {
-          let term = try alg.mul(anl, mCols[ci][li])
-          k[ri][ci] = try k[ri][ci].map { try alg.sub($0, term) } ?? alg.neg(term)
-        }
-        q[ri] = try alg.sub(q[ri], alg.mul(anl, p[li]))
-      }
+    let n = index.count
+    var rhs: [[A.V]] = ports.map { port in
+      var col = Array(repeating: alg.c(0), count: n)
+      for (node, coef) in port.injection { if let i = index[node] { col[i] = coef } }
+      return col
     }
-    return Reduced(nodes: nN, others: nL, k: k, q: q, p: p, m: mCols)
+    rhs.append(s)
+    let sol = n == 0 ? rhs.map { _ in [A.V]() } : try solve(a, rhs)
+    let vf = Array(sol.dropLast()), v0 = sol.last!
+    func portVoltage(_ port: Port, _ nodes: [A.V], withFixed: Bool) throws -> A.V {
+      var acc = alg.c(0)
+      for (node, coef) in port.terms {
+        if let i = index[node] { acc = try alg.add(acc, alg.mul(alg.c(coef), nodes[i])) }
+        else if withFixed, let fv = fixed[node] { acc = try alg.add(acc, alg.mul(alg.c(coef), fv)) }
+      }
+      return acc
+    }
+    let p = try ports.map { try portVoltage($0, v0, withFixed: true) }
+    let k = try ports.map { row in try ports.indices.map { c in try portVoltage(row, vf[c], withFixed: false) } }
+    return Network(ports: ports, v0: v0, vf: vf, p: p, k: k)
   }
 
-  /// Residual and (optionally) Jacobian of the reduced system at device-node voltages xN.
-  func reducedResidual(_ red: Reduced, _ xN: [A.V], jacobian: Bool) throws -> (f: [A.V], j: [[A.V?]]) {
-    var x: [Int: A.V] = [:]
-    for (i, node) in red.nodes.enumerated() { x[node] = xN[i] }
-    let dev = try devices(x, jacobian: jacobian)
-    var f: [A.V] = []
-    var j = red.k
-    for (ri, r) in red.nodes.enumerated() {
-      var acc = try alg.neg(red.q[ri])
-      for (ci, kv) in red.k[ri].enumerated() { if let kv { acc = try alg.add(acc, alg.mul(kv, xN[ci])) } }
-      if let d = dev.f[r] { acc = try alg.add(acc, d) }
-      f.append(acc)
-      if jacobian, let row = dev.j[r] {
-        for (ci, c) in red.nodes.enumerated() {
-          if let d = row[c] { j[ri][ci] = try j[ri][ci].map { try alg.add($0, d) } ?? d }
+  /// Residual R(u) = p - K f(u) - u and (optionally) its Jacobian -K f'(u) - I.
+  func residual(_ net: Network, _ u: [A.V], jacobian: Bool) throws -> (r: [A.V], j: [[A.V?]], f: [A.V]) {
+    let (f, df) = try currents(net.ports, u, jacobian: jacobian)
+    let n = u.count
+    var r: [A.V] = []
+    var j: [[A.V?]] = Array(repeating: Array(repeating: nil, count: n), count: n)
+    for row in 0..<n {
+      var acc = try alg.sub(net.p[row], u[row])
+      for c in 0..<n { acc = try alg.sub(acc, alg.mul(net.k[row][c], f[c])) }
+      r.append(acc)
+      if jacobian {
+        j[row][row] = alg.c(-1)
+        for c in 0..<n {
+          var kd: A.V? = nil  // (K f')[row][c]
+          for m in 0..<n { if let d = df[m][c] { try accumulate(&kd, alg.mul(net.k[row][m], d)) } }
+          if let kd { j[row][c] = try alg.sub(j[row][c] ?? alg.c(0), kd) }
         }
       }
     }
-    return (f, j)
+    return (r, j, f)
   }
 
-  /// All unknown voltages from the device-node voltages.
-  func expand(_ red: Reduced, _ xN: [A.V]) throws -> [Int: A.V] {
+  /// Node voltages for port currents f: v = V0 - Vf f.
+  func nodeVoltages(_ net: Network, _ f: [A.V]) throws -> [Int: A.V] {
     var x: [Int: A.V] = [:]
-    for (i, node) in red.nodes.enumerated() { x[node] = xN[i] }
-    for (li, node) in red.others.enumerated() {
-      var v = red.p[li]
-      for ci in red.nodes.indices { v = try alg.sub(v, alg.mul(red.m[ci][li], xN[ci])) }
-      x[node] = v
+    for i in 0..<index.count {
+      var acc = net.v0[i]
+      for k in f.indices { acc = try alg.sub(acc, alg.mul(net.vf[k][i], f[k])) }
+      x[i] = acc
     }
     return x
   }
 
-  /// Newton on the reduced system from xN: `iterations` steps with each update
-  /// clamped to +-limit volts.
-  func newton(_ red: Reduced, from xN: [A.V], iterations: Int, limit: Double,
+  func voltage(_ node: String, _ x: [Int: A.V]) -> A.V {
+    if let i = index[node] { return x[i] ?? alg.c(0) }
+    return fixed[node] ?? alg.c(0)
+  }
+
+  /// Newton on the ports from u. Junction ports use SPICE's logarithmic limiting
+  /// (a forward step of more than 2 nVt that ends above Vcrit = nVt ln(nVt /
+  /// (sqrt(2) Is)) is compressed to base + nVt ln(1 + (u' - base)/nVt)); other
+  /// ports move at most +-limit per step.
+  func newton(_ net: Network, from u0: [A.V], iterations: Int, limit: Double,
               detach: (A.V) -> A.V = { $0 }) throws -> [A.V] {
-    // Diode nodes take soft-limited steps,
-    // dx / (1 + |dx| / 0.3 V), like SPICE's junction limiting: a full Newton step
-    // into conduction overshoots, and the way back down an exponential is slow.
-    var junction = Set<Int>()
-    for p in net.parts {
-      if p.kind == .diode { p.nodes.compactMap { index[$0] }.forEach { junction.insert($0) } }
+    let vcrit: [A.V?] = try net.ports.map { port in
+      try port.junction.map { j in try alg.mul(j.nvt, alg.log(alg.div(j.nvt, alg.mul(alg.c(2.0.squareRoot()), j.isat)))) }
     }
-    var x = xN
+    var u = u0
     for _ in 0..<iterations {
-      let (f, j) = try reducedResidual(red, x, jacobian: true)
-      let dx = try solve(j, [f.map { try alg.neg($0) }])[0]
-      x = try x.indices.map { i in
-        let step = junction.contains(red.nodes[i])
-          ? try alg.div(dx[i], alg.add(alg.c(1), alg.div(alg.abs(dx[i]), alg.c(0.3))))
-          : try alg.clamp(dx[i], -limit, limit)
-        return detach(try alg.add(x[i], step))
+      let (r, j, _) = try residual(net, u, jacobian: true)
+      let du = try solve(j, [r.map { try alg.neg($0) }])[0]
+      u = try u.indices.map { i in
+        guard let junction = net.ports[i].junction, let vc = vcrit[i] else {
+          return detach(try alg.add(u[i], alg.clamp(du[i], -limit, limit)))
+        }
+        let next = try alg.add(u[i], du[i])
+        let base = try alg.max(u[i], 0)
+        let arg = try alg.max(alg.add(alg.c(1), alg.div(alg.sub(next, base), junction.nvt)), 1e-9)
+        let compressed = try alg.add(base, alg.mul(junction.nvt, alg.log(arg)))
+        let limitIt = try alg.mul(alg.gt(du[i], alg.mul(alg.c(2), junction.nvt)), alg.gt(next, vc))
+        return detach(try alg.add(alg.mul(limitIt, compressed), alg.mul(alg.sub(alg.c(1), limitIt), next)))
       }
     }
-    return x
+    return u
+  }
+}
+
+/// Operating points by circuit source, shared across evaluations (a trainer
+/// re-evaluates the patch every step).
+enum CircuitOperatingPoints {
+  private static let lock = NSLock()
+  private static var cache: [String: (x: [Double], u: [Double], cap: [String: Double])] = [:]
+  static func get(_ key: String) -> (x: [Double], u: [Double], cap: [String: Double])? {
+    lock.lock(); defer { lock.unlock() }
+    return cache[key]
+  }
+  static func set(_ key: String, _ value: (x: [Double], u: [Double], cap: [String: Double])) {
+    lock.lock(); defer { lock.unlock() }
+    cache[key] = value
   }
 }
 
@@ -464,37 +514,55 @@ extension LispEvaluator {
     let unknowns = net.unknowns
     let index = Dictionary(uniqueKeysWithValues: unknowns.enumerated().map { ($1, $0) })
     let caps = net.capacitors
+    let opamps = net.parts.filter { $0.kind == .opamp }
 
-    // DC operating point (capacitors open), by source stepping + damped Newton.
+    // DC operating point (capacitors open), by source stepping + Newton on the ports.
+    // It is the baseline the states are stored relative to, baked into the kernel
+    // as constants, so it is computed once per circuit (from the values' first
+    // numbers) and reused: recomputing it from a trainer's changing values would
+    // change the kernel source, and recompile, every step. A stale baseline only
+    // costs a short settling transient at the start of a run.
+    let cacheKey = "\(args)"
     var opX = Array(repeating: 0.0, count: unknowns.count)
+    var opU: [Double] = []
     var opCap: [String: Double] = [:]
-    if let numbers {
+    if let cached = CircuitOperatingPoints.get(cacheKey) {
+      (opX, opU, opCap) = (cached.x, cached.u, cached.cap)
+    } else if let numbers {
       let alg = NumericAlgebra()
       var fixed0: [String: Double] = ["gnd": 0, net.inputNode: 0]
-      var xN: [Double] = []
-      var full: [Int: Double] = [:]
+      var u: [Double] = []
+      var nodes: [Int: Double] = [:]
       for step in 1...20 {
         for s in net.supplies { fixed0[s.node] = numbers["supply.\(s.node)"]! * Double(step) / 20 }
         let eq = CircuitEquations(alg: alg, net: net, index: index, values: numbers, fixed: fixed0, companions: nil)
-        let red = try eq.reduce()
-        if xN.isEmpty { xN = Array(repeating: 0, count: red.nodes.count) }
+        let nw = try eq.network()
+        if u.isEmpty { u = Array(repeating: 0, count: nw.ports.count) }
         for _ in 0..<200 {
-          let next = try eq.newton(red, from: xN, iterations: 1, limit: 10)
-          let moved = zip(next, xN).map { Swift.abs($0 - $1) }.max() ?? 0
-          xN = next
-          if moved < 1e-10 { break }
+          let next = try eq.newton(nw, from: u, iterations: 1, limit: 10)
+          let moved = zip(next, u).map { Swift.abs($0 - $1) }.max() ?? 0
+          u = next
+          if moved < 1e-12 { break }
         }
-        full = try eq.expand(red, xN)
+        nodes = try eq.nodeVoltages(nw, eq.residual(nw, u, jacobian: false).f)
       }
-      for i in 0..<opX.count { opX[i] = full[i] ?? 0 }
+      opU = u
+      for i in 0..<opX.count { opX[i] = nodes[i] ?? 0 }
+      if ProcessInfo.processInfo.environment["DGEN_CIRCUIT_DEBUG"] != nil {
+        FileHandle.standardError.write(Data("circuit operating point: \(zip(unknowns, opX).map { "\($0)=\($1)" }.joined(separator: " "))\n".utf8))
+      }
+      guard opX.allSatisfy(\.isFinite), opU.allSatisfy(\.isFinite) else {
+        throw LispError.invalidArgument("circuit: the DC operating point did not converge")
+      }
       for cap in caps {
         func v(_ n: String) -> Double { index[n].map { opX[$0] } ?? fixed0[n] ?? 0 }
         opCap[cap.name] = v(cap.nodes[0]) - v(cap.nodes[1])
       }
+      CircuitOperatingPoints.set(cacheKey, (opX, opU, opCap))
     }
 
-    // Per-sample state: Newton start per device node, (voltage, current) per capacitor,
-    // stored as deviations from the operating point.
+    // Per-sample state, stored as deviations from the operating point: Newton
+    // start per port, (voltage, current) per capacitor, op-amp integrators.
     let lanes = batchLaneCount ?? dataset?.rows
     func makeState() -> (read: EvalResult, write: (EvalResult) throws -> Void) {
       if let lanes {
@@ -514,10 +582,8 @@ extension LispEvaluator {
       return (.signal(h.read), { v in _ = h.write(try self.requireSignal(self.promoteToValue(v))) })
     }
     let g = GraphAlgebra(ev: self)
-    // Only device nodes need a Newton starting point; linear nodes follow from them.
-    let deviceNodes = CircuitEquations(alg: g, net: net, index: index, values: [:], fixed: [:], companions: nil).deviceNodes
-    let nodeStates = Dictionary(uniqueKeysWithValues: deviceNodes.map { ($0, makeState()) })
     let capStates = caps.map { _ in (v: makeState(), i: makeState()) }
+    let opampStates = opamps.map { _ in (vo: makeState(), dvo: makeState()) }
 
     let T = 1.0 / Double(DGenConfig.sampleRate)
     var fixed: [String: EvalResult] = ["gnd": .float(0), net.inputNode: input]
@@ -537,9 +603,6 @@ extension LispEvaluator {
       companions[cap.name] = (gc, h)
       companionsD[cap.name] = (g.detach(gc), g.detach(h))
     }
-    let valuesD = graphValues.mapValues { g.detach($0) }
-    let opamps = net.parts.filter { $0.kind == .opamp }
-    let opampStates = opamps.map { _ in (vo: makeState(), dvo: makeState()) }
     var integrators: [String: (vo: EvalResult, dvo: EvalResult)] = [:]
     var integratorsD: [String: (vo: EvalResult, dvo: EvalResult)] = [:]
     for (k, op) in opamps.enumerated() {
@@ -548,44 +611,47 @@ extension LispEvaluator {
       integrators[op.name] = (vo, dvo)
       integratorsD[op.name] = (g.detach(vo), g.detach(dvo))
     }
+    let valuesD = graphValues.mapValues { g.detach($0) }
     let eq = CircuitEquations(alg: g, net: net, index: index, values: graphValues, fixed: fixed, companions: companions,
                               opampStates: integrators, period: T)
     let eqD = CircuitEquations(alg: g, net: net, index: index, values: valuesD, fixed: fixedD, companions: companionsD,
                                opampStates: integratorsD, period: T)
+    let nw = try eq.network(), nwD = try eqD.network()
+    let portStates = nw.ports.map { _ in makeState() }
 
-    // Newton under detach on the device nodes, from the previous sample's solution,
-    // then one corrected step: residual with gradients, Jacobian detached.
-    let red = try eq.reduce(), redD = try eqD.reduce()
-    // Start from the previous sample's solution; an op-amp output starts from the
-    // integrator's prediction vo + T dvo (its tanh is too steep to start flat).
-    var predicted: [Int: EvalResult] = [:]
-    for op in opamps {
-      if let o = index[op.nodes[2]], let st = integratorsD[op.name] {
-        predicted[o] = try g.add(st.vo, g.mul(g.c(T), st.dvo))
-      }
+    // Newton under detach on the ports, from the previous sample's solution, then
+    // one corrected step: residual with gradients, Jacobian detached.
+    let start = try nw.ports.indices.map { i in
+      g.detach(try g.add(portStates[i].read, g.c(i < opU.count ? opU[i] : 0)))
     }
-    let start = try red.nodes.map { i in
-      g.detach(try predicted[i] ?? g.add(nodeStates[i]!.read, g.c(opX[i])))
+    let ud = try eqD.newton(nwD, from: start, iterations: net.iterations, limit: 20, detach: g.detach)
+    let us: [EvalResult]
+    if nw.ports.isEmpty {
+      us = []
+    } else {
+      let (rFull, _, _) = try eq.residual(nw, ud, jacobian: false)
+      let (_, jDet, _) = try eqD.residual(nwD, ud, jacobian: true)
+      let du = try eqD.solve(jDet, [rFull.map { try g.neg($0) }])[0]
+      us = try ud.indices.map { i in try g.add(ud[i], du[i]) }
     }
-    let xd = try eqD.newton(redD, from: start, iterations: net.iterations, limit: 20, detach: g.detach)
-    let (fFull, _) = try eq.reducedResidual(red, xd, jacobian: false)
-    let (_, jDet) = try eqD.reducedResidual(redD, xd, jacobian: true)
-    let dx = red.nodes.isEmpty ? [] : try eqD.solve(jDet, [fFull.map { try g.neg($0) }])[0]
-    let xsN = try xd.indices.map { i in try g.add(xd[i], dx[i]) }
-    let xs = try eq.expand(red, xsN)
+    let (_, _, fs) = try eq.residual(nw, us, jacobian: false)
+    let xs = try eq.nodeVoltages(nw, fs)
 
     // Advance the states.
-    for (i, state) in nodeStates { try state.write(g.sub(xs[i]!, g.c(opX[i]))) }
+    for i in nw.ports.indices { try portStates[i].write(g.sub(us[i], g.c(i < opU.count ? opU[i] : 0))) }
     for (k, cap) in caps.enumerated() {
       let v = try g.sub(eq.voltage(cap.nodes[0], xs), eq.voltage(cap.nodes[1], xs))
       let comp = companions[cap.name]!
       try capStates[k].v.write(g.sub(v, g.c(opCap[cap.name] ?? 0)))
       try capStates[k].i.write(g.sub(g.mul(comp.g, v), comp.h))
     }
+    var portOf: [Int: Int] = [:]
+    for (i, port) in nw.ports.enumerated() where net.parts[port.part].kind == .opamp { portOf[port.part] = i }
     for (k, op) in opamps.enumerated() {
       let rest = index[op.nodes[2]].map { opX[$0] } ?? 0
+      let partIndex = net.parts.firstIndex { $0.name == op.name }!
       try opampStates[k].vo.write(g.sub(eq.voltage(op.nodes[2], xs), g.c(rest)))
-      try opampStates[k].dvo.write(eq.opampSlope(op, xs))
+      try opampStates[k].dvo.write(eq.opampSlope(op, us[portOf[partIndex]!]))
     }
     switch net.output.count {
     case 1: return eq.voltage(net.output[0], xs)
@@ -666,6 +732,20 @@ extension LispEvaluator {
         for (k, v) in kv { guard vals[k] != nil else { throw LispError.invalidArgument("circuit: opamp has no :\(k)") }; vals[k] = v }
         net.parts.append(.init(kind: .opamp, name: try atom(pos[0], "part name"),
                                nodes: try pos[1...3].map { try atom($0, "node") }, values: vals))
+      case "bjt":
+        guard pos.count == 4 else { throw LispError.invalidArgument("circuit: (bjt NAME BASE COLLECTOR EMITTER [:type npn|pnp :is .. :bf .. :br .. :vt ..])") }
+        let name = try atom(pos[0], "part name")
+        var vals = Netlist.bjtDefaults.mapValues { ASTNode.atom(String($0)) }
+        for (k, v) in kv {
+          if k == "type" {
+            guard case .atom(let t) = v, t == "npn" || t == "pnp" else { throw LispError.invalidArgument("circuit: bjt :type is npn or pnp") }
+            if t == "pnp" { net.pnp.insert(name) }
+            continue
+          }
+          guard vals[k] != nil else { throw LispError.invalidArgument("circuit: bjt has no :\(k)") }
+          vals[k] = v
+        }
+        net.parts.append(.init(kind: .bjt, name: name, nodes: try pos[1...3].map { try atom($0, "node") }, values: vals))
       case "supply":
         guard pos.count == 2 else { throw LispError.invalidArgument("circuit: (supply NODE VOLTS)") }
         net.supplies.append((try atom(pos[0], "node"), pos[1]))
