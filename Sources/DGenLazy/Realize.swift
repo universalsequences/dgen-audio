@@ -300,6 +300,56 @@ extension LazyGraph {
         }
     }
 
+    /// Physical (offset, contents) of every forward recurrent-state cell, for
+    /// `carryRecurrentState`: history cells, delay lines, and circular
+    /// `bufferView` rings with their write cursors (so FIRs stream seamlessly).
+    /// Gradient carry cells and stateful clocks (phasors) are never carried.
+    func snapshotRecurrentState(context: ExecutionContext) -> [(Int, [Float])] {
+        guard let mem = context.runtime.memoryPointer() else { return [] }
+        let runtimeId = ObjectIdentifier(context.runtime)
+        if recurrentStateLayout?.runtime != runtimeId {
+            let g = context.compilationResult.graph
+            let mappings = context.compilationResult.cellAllocations.cellMappings
+            var cells = Set<CellID>()
+            for node in g.nodes.values {
+                switch node.op {
+                case .historyRead(let c), .historyWrite(let c), .historyReadWrite(let c):
+                    cells.insert(c)
+                case .delayLine(let buf, let pos, let out, _, _):
+                    cells.formUnion([buf, pos, out])
+                default: break
+                }
+            }
+            // Carry circular bufferView rings and their write-head accumulators.
+            for tensor in g.tensors.values {
+                for transform in tensor.transforms {
+                    if case .slidingWindow(_, _, let posNode?) = transform {
+                        cells.insert(tensor.cellId)
+                        var stack = [posNode]
+                        var visited = Set<NodeID>()
+                        while let nid = stack.popLast() {
+                            guard visited.insert(nid).inserted, let n = g.nodes[nid] else { continue }
+                            if case .accum(let c) = n.op {
+                                cells.insert(c)
+                            } else {
+                                stack.append(contentsOf: n.inputs)
+                            }
+                        }
+                    }
+                }
+            }
+            // Only cells with a known physical slot and size are carried.
+            let layout = cells.sorted().compactMap { c -> (offset: Int, size: Int)? in
+                guard let offset = mappings[c], let size = g.cellAllocationSizes[c] else { return nil }
+                return (offset, size)
+            }
+            recurrentStateLayout = (runtimeId, layout)
+        }
+        return (recurrentStateLayout?.cells ?? []).map { cell in
+            (cell.offset, Array(UnsafeBufferPointer(start: mem + cell.offset, count: cell.size)))
+        }
+    }
+
     /// Inject tensor data into memory buffer
     func injectTensorData(context: ExecutionContext) {
         if let memPtr = context.runtime.memoryPointer() {
@@ -331,9 +381,17 @@ extension LazyGraph {
     /// Run the compiled graph
     func run(context: ExecutionContext, preserveState: Bool) throws {
         if !preserveState {
+            let carried = carryRecurrentState && !pendingRecurrentStateReset
+                ? snapshotRecurrentState(context: context) : []
+            pendingRecurrentStateReset = false
             context.runtime.zeroAllBuffers()
             injectTensorData(context: context)
             injectSignalParams(context: context)
+            if let mem = context.runtime.memoryPointer() {
+                for (offset, values) in carried {
+                    values.withUnsafeBufferPointer { (mem + offset).update(from: $0.baseAddress!, count: $0.count) }
+                }
+            }
         }
         let executionStart = CFAbsoluteTimeGetCurrent()
         context.runtime.runNoCopy(frameCount: context.frameCount)

@@ -28,7 +28,7 @@ import XCTest
 ///    it is a *separate* defect: it reproduces with a plain static
 ///    `Tensor.param` and no `sampleRow`, so it is not about frame-rate
 ///    operands. Pinned below.
-final class HopGatedSpectralGradientTests: XCTestCase {
+final class HopGatedSpectralGradientTests: DGenTestCase {
   private let frameCount = 256
   private let N = 16
 

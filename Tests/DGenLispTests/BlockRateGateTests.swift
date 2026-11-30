@@ -6,7 +6,7 @@ import XCTest
 @testable import DGenLisp
 
 /// Block-rate coefficient math and delay lines inside block-gated regions.
-final class BlockRateGateTests: XCTestCase {
+final class BlockRateGateTests: DGenTestCase {
   private var savedConfig: (Backend, Float, Int)!
   private let toggles = ["DGEN_DISABLE_EVENT_PROMOTION"]
 

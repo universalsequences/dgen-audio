@@ -5,7 +5,7 @@ import XCTest
 
 @testable import DGenLisp
 
-final class AnalyticADSRLoweringTests: XCTestCase {
+final class AnalyticADSRLoweringTests: DGenTestCase {
     func testRewritesCallsOnlyAndLeavesRenderTreeExact() throws {
         let nodes = try parseSource("""
             (defmacro adsr (gate trigger attack decay sustain release) gate)

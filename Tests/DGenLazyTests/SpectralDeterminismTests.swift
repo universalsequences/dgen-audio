@@ -4,7 +4,7 @@ import XCTest
 
 /// Tests that spectral loss evaluation is deterministic —
 /// identical parameters must produce identical loss values across runs.
-final class SpectralDeterminismTests: XCTestCase {
+final class SpectralDeterminismTests: DGenTestCase {
   private let frameCount = 256
   private let sampleRate: Float = 2000.0
 

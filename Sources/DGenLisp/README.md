@@ -199,6 +199,171 @@ must be at least `--multistart-lanes` when enabled. CMA-ES takes precedence if
 Implementation caveats and protocol details are tracked in
 [`docs/TRAIN_SUBCOMMAND_NOTES.md`](../../docs/TRAIN_SUBCOMMAND_NOTES.md).
 
+## Effect Capture (`train-effect`)
+
+Fit an effect patch to recordings of a real processor, NAM-style: play a test
+signal through the device (or plugin), record the output, and train the
+patch's learnable tensors so `patch(input)` matches the recording sample by
+sample.
+
+```bash
+dgenlisp train-effect --patch fx.lisp --input dry.wav --target wet.wav \
+  [--frames 4096] [--warm 1024] [--batch 16] [--steps 2000] [--lr 0.003] \
+  [--cond knob.wav] [--stream K] [--eval-every 100] [--holdout-every 5]
+```
+
+- The patch reads the audio with `(in 1)` and ends with `(out y 1)`. During
+  training `(in 1)` is a per-lane signal: `--batch` random snippets of
+  `--frames` samples run side by side.
+- Loss is ESR (squared error divided by target energy), scored after the first
+  `--warm` samples of each snippet so state can settle.
+- Every `--holdout-every`-th one-second block is held out; held-out ESR is
+  printed every `--eval-every` steps and the best weights are kept.
+- `--init-gain NAME` sets the learnable log output gain NAME (used as
+  `(* (exp (learn NAME 0)) y)`) to the least-squares gain before training,
+  for a capture whose output level is unknown (the polarity is reported).
+  With `--steps 0` nothing is trained: the run only reports the gain,
+  polarity and held-out ESR of the starting weights.
+- A step whose loss is not finite (a model driven far outside its working
+  range) is skipped instead of poisoning the weights.
+- `--eval-batches N` validates on N evenly spaced held-out batches instead
+  of all of them (quick screening runs); `--holdout-block SECONDS` lengthens
+  the held-out blocks (default 1 s) for devices with seconds of memory.
+- `--population S` trains S independent sets of the patch's `(learn ...)`
+  scalars side by side in one run (the starts of a search): each start gets
+  its own `--batch` lanes of the same snippets, and its own held-out ESR,
+  closed-form gain and best weights. Weight files hold one value per start (a
+  one-value file seeds all of them), and the output polarity found by
+  `--init-gain` is kept per start in `polarity.json` beside the patch. A start
+  whose gradients stop being finite is frozen; the others keep training. The
+  GPU runs many lanes for little more than the time of a few, so 16-32 starts
+  of 8 lanes cost about a fifth per start of separate runs.
+- `--cond knob.wav` supplies a conditioning signal, sample-aligned with the
+  input and read as `(in 2)`: e.g. the setting of a drive knob, with renders at
+  several settings concatenated, so one patch learns how the device responds
+  across the knob's range.
+- `--stream K` trains K consecutive snippets per lane with recurrent state
+  carried between them (truncated BPTT), for effects whose memory is longer
+  than one snippet.
+- The best weights are written to each learnable tensor's `@file`, where
+  `dgenlisp compile` loads them as constant data: the trained patch compiles
+  into a realtime effect with no further steps.
+
+### `(lstm H x)`
+
+```lisp
+(out (lstm 24 (in 1) @name "core") 1)             ; 24 hidden units, 1 layer
+(lstm 32 x @name "amp" @layers 2 @seed 7 @file "weights/amp")
+```
+
+A NAM-style LSTM (stacked LSTM layers plus a linear head) over a mono signal.
+Its weights are the learnable tensors `<name>.l<k>.wx|wh|b` and
+`<name>.head.w|b`, stored as JSON tensor files `<prefix>.<part>.json` beside
+the patch (the prefix is `@name` unless `@file` overrides it). Under
+`train-effect` they start from those files when present, else from the
+standard LSTM initialization; compiling requires the files.
+
+`@lr SCALE` multiplies the learning rate for the form's weights (each scale
+gets its own optimizer); `fir` takes it too.
+
+### `(fir x N)`
+
+```lisp
+(def lin (fir x 4096 @name "ir" @lr 0.02))   ; learnable 4096-tap FIR
+(out (+ lin (lstm 24 lin @name "core")) 1)
+```
+
+An N-tap FIR whose taps are the learnable tensor `<name>.taps`, stored in
+`<prefix>.taps.json`. Taps are in window order: `(buffer x N)` exposes the
+last N samples with the newest last, so the taps are the impulse response
+reversed. Under `train-effect` they start from the file (e.g. a measured
+impulse response) or else from an identity impulse; compiling requires the
+file. Per-lane input (training) gives one FIR per lane.
+
+The patch above is the typical capture shape: known linear structure (a
+measured or learned impulse response) around a small LSTM that learns the
+nonlinear correction. Give the FIR a smaller `@lr` than the LSTM: with all
+4096 taps at the LSTM's rate the FIR overfits the training snippets.
+
+### `(learn "name" INIT)`
+
+```lisp
+(def g (exp (learn "hp.cutoff" -6.1)))        ; log-parameterized coefficient
+(def drive (learn "drive" 1 @min 0.1 @max 20))
+(defmacro onepole-hp (x nm g0)                ; name parts are concatenated,
+  (make-history s)                            ; so a macro can name its own
+  (def v (* (- x (read-history s)) (exp (learn (nm ".g") g0))))  ; parameters
+  (def lp (+ v (read-history s)))
+  (write-history s (+ lp v))
+  (- x lp))
+```
+
+One learnable scalar (a component value, a gain, a filter coefficient),
+stored as a one-element tensor in `<name>.json` (or `@file`). Under
+`train-effect` it starts from the file, else from INIT; compiling loads the
+file. `@lr` scales its learning rate; `@min`/`@max` clamp it where it is used.
+With `learn` and per-lane `make-history` state, a patch can be a circuit model
+(filters, waveshapers, implicit solves) whose component values are fitted to a
+recording. Cutoffs and other positive, wide-range values train best in log
+space, as above; filters also train far better from an initial guess fitted to
+the measured frequency response than from a generic one.
+
+### `(circuit INPUT PART... :output NODE)`
+
+```lisp
+(def y (circuit (* (in 2) (in 1))           ; input node `in` driven by this signal
+  (supply    vb 300)
+  (resistor  Rs   in a   38000)
+  (capacitor Cin  a  b   22e-9)
+  (resistor  Rg   b  gnd 1e6)
+  (resistor  Rgs  b  g   68000)
+  (triode    V1   g  p   k)                 ; 12AX7 defaults; :mu :gamma :c :g ... override
+  (resistor  Rk   k  gnd 1500)
+  (capacitor Ck   k  gnd 22e-6)
+  (resistor  Rp   vb p   (exp (learn "lRp" 11.5)))   ; a trainable component value
+  (capacitor Cl   p  gnd 100e-12)
+  (capacitor Cout p  o   22e-9)
+  (resistor  RL   o  gnd 1e6)
+  :output o))
+(out (/ y 62.8) 1)
+```
+
+A netlist compiled to a differentiable per-sample simulation. Parts are
+`resistor`, `capacitor` (`:method euler` for a stiff branch the trapezoid
+rule rings on), `diode` (`:is`, `:nvt`), `bjt` (`(bjt NAME BASE COLLECTOR
+EMITTER)`, Ebers-Moll: `:type npn|pnp :is :bf :br :vt`), `triode`
+(Dempwolf-Zoelzer model with grid current: `:g :c :mu :gamma :gg :cg :xi
+:ig0`), `opamp` (`(opamp NAME PLUS MINUS OUT)`, a slew-limited macromodel:
+`:sr :gbw :vmax`) and `supply` (a fixed node voltage); nodes are names,
+`gnd` is ground, `:input` (default `in`) is the node driven by INPUT, and
+`:output` is a node or a pair `(A B)`. Every value is an expression, so
+`(learn ...)` makes a component value trainable with `train-effect`.
+
+Each sample (the DK method): capacitors become trapezoidal companions; the
+linear network is solved for the nonlinear devices' port voltages (diode
+Vak, transistor Vbe/Vbc, triode Vgk/Vak, op-amp V+ - V-) as u = p - K f(u),
+where K depends only on component values, so it is computed once, not per
+sample; Newton runs on those few ports under `detach` from the previous
+sample's solution (`:iterations`, default 16), with SPICE's logarithmic
+junction limiting and the exponential continued linearly past 30 nVt; one
+corrected step with the Jacobian detached then carries the exact
+implicit-function gradient into every value. An op-amp output is a stiff
+Norton source following its integrator. States start at the DC operating
+point, solved numerically from the values' first numbers (literals,
+arithmetic, `learn`) and kept for the circuit, so training does not
+recompile every step. Component values heard only as products (R and C of
+one time constant, or every impedance scaled together) are not individually
+identifiable from audio: fix one reference value.
+
+### `(detach x)` and implicit solves
+
+`(detach x)` passes `x` through but stops gradients. With it a per-sample
+implicit equation f(y) = 0 (a diode or tube stage in a circuit model) can be
+solved by Newton steps under `detach` followed by one corrected step
+`y - f(y) / (detach f'(y))`, which keeps the solution and carries the exact
+implicit-function gradient into every parameter (`implicitSolve` in DGenLazy
+packages this).
+
 ## Language Reference
 
 ### Comments

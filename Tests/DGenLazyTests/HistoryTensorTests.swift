@@ -4,7 +4,7 @@ import XCTest
 
 /// Tests for tensor-based history feedback loops
 /// Working toward full membrane simulation
-final class HistoryTensorTests: XCTestCase {
+final class HistoryTensorTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

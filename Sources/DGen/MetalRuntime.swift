@@ -449,6 +449,10 @@ public class MetalCompiledKernel: CompiledKernelRuntime {
 
     let totalThreads = kernel.dispatchMode.threadCount(frameCount: frameCount)
     let maxThreadsPerGroup = pipelineState.maxTotalThreadsPerThreadgroup
+    if case .cooperative(let n, _, _) = kernel.dispatchMode, n > maxThreadsPerGroup {
+      // Barriers only synchronize within a threadgroup; splitting would race.
+      fatalError("cooperative kernel needs \(n) threads in one threadgroup; pipeline allows \(maxThreadsPerGroup)")
+    }
     let threadGroupWidth =
       totalThreads == 1
       ? 1

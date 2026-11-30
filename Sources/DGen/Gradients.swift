@@ -78,6 +78,10 @@ extension Graph {
       }
     }
 
+    // Record first backward node ID so unreachable pure backward nodes (e.g.
+    // gradients created for constant or non-target inputs) can be pruned below.
+    let firstBackwardNodeId = next
+
     // Seed: gradient of loss w.r.t. itself = 1.0
     grads[loss] = n(.constant(1.0), [])
 
@@ -101,7 +105,7 @@ extension Graph {
     }
 
     // Walk in reverse topological order
-    let (reverseOrder, relevantHistoryCells, cutTargets) = reverseTopologicalOrder(
+    let (reverseOrder, relevantHistoryCells, cutTargets, onTargetPath) = reverseTopologicalOrder(
       from: [loss] + historyWriteRoots, targets: targets)
     for nodeId in reverseOrder {
       guard let upstreamGrad = grads[nodeId],
@@ -120,10 +124,12 @@ extension Graph {
       }
       let inputGrads = node.op.backward(graph: self, node: node, gradOutput: sequencedGrad)
 
-      // Accumulate gradients (as graph nodes, not values!)
+      // Accumulate gradients (as graph nodes, not values!) only for inputs that
+      // can reach a target or relevant history cell.
       for (inputId, grad) in zip(node.inputs, inputGrads) {
         guard let grad = grad else { continue }
         if frequencySinks.contains(inputId) { continue }
+        if onTargetPath[inputId] != true { continue }
 
         if let existing = grads[inputId] {
           grads[inputId] = n(.add, [existing, grad])
@@ -146,18 +152,72 @@ extension Graph {
     // carry cell for the previous frame to read. A history whose written value no target
     // reaches carries no gradient: its read may still pick up a gradient from an on-path
     // consumer, but no backward ever reads that carry, so it is skipped.
-    for (nodeId, node) in nodes {
+    // Sorted: this allocates carry cells and nodes, so dictionary order would
+    // give the same graph different ids/kernels per build (cache misses).
+    // Several reads of one cell (the same state used in separate expressions)
+    // each hold part of the carry: their gradients are summed into one write,
+    // since a write per read would keep only the last.
+    var readGrads: [CellID: NodeID] = [:]
+    for nodeId in nodes.keys.sorted() {
+      guard let node = nodes[nodeId] else { continue }
       if case .historyRead(let cellId) = node.op, relevantHistoryCells.contains(cellId),
         let gradNodeId = grads[nodeId]
       {
-        let carryCell = getGradCarryCell(for: cellId)
-        let zero = n(.seq, [gradNodeId, n(.constant(0.0), [])])
-        let writeNode = n(.memoryWrite(carryCell), [zero, gradNodeId])
-        addGradientSideEffect(writeNode)
+        readGrads[cellId] = readGrads[cellId].map { n(.add, [$0, gradNodeId]) } ?? gradNodeId
       }
     }
+    for (cellId, gradNodeId) in readGrads.sorted(by: { $0.key < $1.key }) {
+      let carryCell = getGradCarryCell(for: cellId)
+      let zero = n(.seq, [gradNodeId, n(.constant(0.0), [])])
+      let writeNode = n(.memoryWrite(carryCell), [zero, gradNodeId])
+      addGradientSideEffect(writeNode)
+    }
+
+    // Prune pure backward nodes that cannot reach any target gradient or side effect
+    // (e.g., `mul`/`sum` gradients created by `op.backward` for constant inputs).
+    // Without this, dead tensor-shaped backward nodes survive DCE and force forward
+    // and BPTT kernels to materialize hundreds of unused frame-aware arrays to memory.
+    pruneDeadBackwardNodes(since: firstBackwardNodeId, targets: targets, grads: grads)
 
     return grads
+  }
+
+  private static func isPureBackwardOp(_ op: LazyOp) -> Bool {
+    if DeadCodeEliminationPass.isPure(op) { return true }
+    switch op {
+    case .sum, .sumAxis, .maxAxis, .meanAxis,
+      .expand, .expandAxis, .expandView, .reshape, .transpose, .shrink, .pad,
+      .repeatView, .asStrided, .seq:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private func pruneDeadBackwardNodes(
+    since firstBackwardNodeId: NodeID, targets: Set<NodeID>, grads: [NodeID: NodeID]
+  ) {
+    var roots: [NodeID] = []
+    for target in targets {
+      if let g = grads[target] { roots.append(g) }
+    }
+    roots.append(contentsOf: gradientSideEffects)
+    for (id, node) in nodes where id >= firstBackwardNodeId {
+      if nodeToTensor[id] != nil || !Self.isPureBackwardOp(node.op) {
+        roots.append(id)
+      }
+    }
+    var live = Set<NodeID>()
+    var stack = roots
+    while let id = stack.popLast() {
+      guard id >= firstBackwardNodeId, live.insert(id).inserted, let node = nodes[id] else {
+        continue
+      }
+      stack.append(contentsOf: node.allDependencies)
+    }
+    for id in Array(nodes.keys) where id >= firstBackwardNodeId && !live.contains(id) {
+      nodes.removeValue(forKey: id)
+    }
   }
 
   /// Add a side-effect node that should execute during gradient computation
@@ -182,7 +242,8 @@ extension Graph {
   /// `cutTargets` are reached targets that no gradient can reach: every route from the roots
   /// crosses a zero-derivative input (e.g. a param read only through `floor` or a comparison).
   private func reverseTopologicalOrder(from roots: [NodeID], targets: Set<NodeID>)
-    -> (order: [NodeID], relevantHistoryCells: Set<CellID>, cutTargets: Set<NodeID>)
+    -> (order: [NodeID], relevantHistoryCells: Set<CellID>, cutTargets: Set<NodeID>,
+        onTargetPath: [NodeID: Bool])
   {
     let topo = topologicalOrder(from: roots)
     var relevantCells = Set<CellID>()
@@ -223,7 +284,7 @@ extension Graph {
     let cutTargets = targets.filter { onTargetPath[$0] != nil && !live.contains($0) }
     var order = topo.filter { onTargetPath[$0] == true }
     order.reverse()
-    return (order, relevantCells, cutTargets)
+    return (order, relevantCells, cutTargets, onTargetPath)
   }
 
   /// Standard topological sort from one or more root nodes.
@@ -329,7 +390,8 @@ extension LazyOp {
   /// when a backward rule changes.
   func hasZeroDerivative(input i: Int) -> Bool {
     switch self {
-    case .gt, .gte, .lt, .lte, .eq, .and, .or, .xor, .sign, .floor, .ceil, .round:
+    case .gt, .gte, .lt, .lte, .eq, .and, .or, .xor, .sign, .floor, .ceil, .round, .detach,
+      .circuitNewton, .circuitNewtonPort:
       return true
     case .gswitch, .selector:
       return i == 0
@@ -489,6 +551,12 @@ extension LazyOp {
     case .neg:
       // d(-x)/dx = -grad
       return [g.n(.neg, [gradOutput])]
+
+    case .detach:
+      // Stop-gradient (e.g. implicit-function-theorem tricks around a solve).
+      return [nil]
+    case .circuitNewton, .circuitNewtonPort:
+      return Array(repeating: nil, count: node.inputs.count)
 
     case .abs:
       // d(|x|)/dx = sign(x) * grad
@@ -778,9 +846,16 @@ extension LazyOp {
           result = try! g.sum(result, axis: axis)
         }
       }
-      // sumAxis removes dimensions, but we need to keep them as size-1
-      // Reshape back to original input shape
-      result = g.n(.reshape(inputShape), [result])
+      // sumAxis removes dimensions, but we need to keep them as size-1.
+      // Reducing every axis of a rank-1 broadcast ([1] -> [B]) yields a SCALAR
+      // `.sum` node; reshape is a tensor view and silently mis-reads a scalar
+      // (wrong gradients, sumAxis emission failures inside recurrences), so a
+      // scalar is lifted with `.expand` (scalar -> tensor broadcast) instead.
+      if case .tensor = g.nodes[result]?.shape {
+        result = g.n(.reshape(inputShape), [result])
+      } else {
+        result = g.n(.expand(inputShape), [result])
+      }
       return [result]
 
     case .repeatView(_):
@@ -852,8 +927,12 @@ extension LazyOp {
       let carryCell = g.getGradCarryCell(for: cellId)
       // Use seq to order the carry read AFTER gradOutput, ensuring the memoryRead
       // node is a backward node (nodeId > lastForwardNodeId) and stays in the
-      // BPTT block alongside other backward ops.
-      let zero = g.n(.seq, [gradOutput, g.n(.constant(0.0), [])])
+      // BPTT block alongside other backward ops. It is also sequenced after the
+      // write itself, so it varies per frame even when gradOutput does not (a
+      // statement-form write's zero seed): a frame-invariant carry read would be
+      // hoisted out of the reverse-time loop and read the carry only once.
+      let anchored = g.n(.seq, [node.id, gradOutput])
+      let zero = g.n(.seq, [anchored, g.n(.constant(0.0), [])])
       // Read gradient from carry cell (from future timestep)
       let carryGrad = g.n(.memoryRead(carryCell), [zero])
       // Pass through downstream gradient + temporal carry
@@ -901,8 +980,10 @@ extension LazyOp {
         tensor.cellId == cellId,
         case .tensor(let shape) = lastNode.shape
       {
-        // bufferView backward: convert tensor gradient → scalar gradient
-        let windowSize = shape.reduce(1, *)
+        // bufferView backward: convert tensor gradient → scalar (lanes == 1) or [lanes] gradient
+        let lanes = g.laneRingStride(firstNode) != nil ? shape[0] : 1
+        let windowSize = lanes > 1 ? shape[1] : shape.reduce(1, *)
+        let totalElems = lanes * windowSize
 
         // Hop-based buffers only produce a window per hop, so the gradient
         // tape needs one slot per hop, not per frame (see frameAwareCellHops).
@@ -911,21 +992,22 @@ extension LazyOp {
         let gradSlots = hop > 1 ? (g.maxFrameCount + hop - 1) / hop : g.maxFrameCount
 
         // Allocate frame-indexed gradient cell
-        let gradCell = g.allocFrameAware(tensorSize: windowSize, frameCount: gradSlots)
+        let gradCell = g.allocFrameAware(tensorSize: totalElems, frameCount: gradSlots)
         g.frameAwareCellHops[gradCell] = hop > 1 ? hop : nil
 
         // Phase 1: Store gradient tensor elements to frame-indexed cell
         let storeOp = g.n(
-          .bufferViewGradStore(gradCell: gradCell, windowSize: windowSize),
+          .bufferViewGradStore(gradCell: gradCell, windowSize: totalElems),
           [gradOutput])
         g.addGradientSideEffect(storeOp)
 
-        // Phase 2: Read scalar gradient per frame (cross-frame sum)
+        // Phase 2: Read per-frame gradient (cross-frame sum, per lane when lanes > 1)
         let readOp = g.n(
-          .bufferViewGradRead(gradCell: gradCell, windowSize: windowSize),
-          [storeOp])
+          .bufferViewGradRead(gradCell: gradCell, windowSize: windowSize, lanes: lanes),
+          [storeOp],
+          shape: lanes > 1 ? .tensor([lanes]) : .scalar)
 
-        // Scalar gradient goes to memoryWrite (input 0), zero for others
+        // Gradient goes to memoryWrite (input 0), zero for others
         let zero = g.n(.constant(0.0), [])
         return node.inputs.enumerated().map { (i, _) in
           i == 0 ? readOp : zero
@@ -1367,7 +1449,7 @@ extension LazyOp {
     case .sampleGradWrite(_, _, _, _, _, _, _), .sampleGradReduce(_, _, _, _, _, _, _, _),
       .peekGradWrite(_, _, _, _, _, _, _), .peekGradReduce(_, _, _, _, _, _, _),
       .overlapAddGradStore(_), .overlapAddGradGather(_, _, _, _),
-      .bufferViewGradStore(_, _), .bufferViewGradRead(_, _):
+      .bufferViewGradStore(_, _), .bufferViewGradRead(_, _, _):
       // Gradient ops don't need their own gradients
       return node.inputs.map { _ in nil }
 
@@ -1647,6 +1729,13 @@ extension LazyOp {
     }
 
     var result = grad
+
+    // A single-element target ([1], [1,1], ...) is a full reduction: sumAxis on
+    // the last remaining axis would produce a rank-0 tensor the emitters
+    // reject, so sum to a scalar and broadcast it back to the target shape.
+    if targetShape.reduce(1, *) == 1 && gradShape.reduce(1, *) > 1 {
+      return g.n(.expand(targetShape), [g.n(.sum, [grad])])
+    }
 
     // Find axes where target has size 1 but grad has size > 1
     // We need to sum along these axes, going from highest to lowest

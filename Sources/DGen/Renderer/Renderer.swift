@@ -48,6 +48,16 @@ public enum DispatchMode: Equatable {
   /// thread per tensor lane (lane-parallel reverse recurrence)
   case selfManagedThreads(Int)
 
+  /// N threads in ONE threadgroup cooperating on a sequential tensor
+  /// recurrence: each shape region's element loop is strided by the thread's
+  /// index in the threadgroup, with a threadgroup barrier between regions.
+  /// `ownFrameLoop`: the block emits its own (e.g. reverse BPTT) frame loop;
+  /// otherwise the renderer wraps the body in the forward frame loop.
+  /// `groups` threadgroups run side by side when the compiler proved the
+  /// block's lanes (leading axis) independent; each owns `1/groups` of every
+  /// region and synchronizes only with itself.
+  case cooperative(threads: Int, groups: Int, ownFrameLoop: Bool)
+
   /// frameCount threads, threadGroupSize=1 (for kernels using threadgroup scratch memory)
   case perFrameThreadgroup1
 
@@ -78,6 +88,8 @@ extension DispatchMode {
     case .perFrameScaledThreadgroup1(let n): return frameCount * max(1, n)
     case .fixedWithFrameLoop(let n), .staticThreads(let n), .selfManagedThreads(let n):
       return max(1, n)
+    case .cooperative(let n, let groups, _):
+      return max(1, n) * max(1, groups)
     case .gemm(let tilesM, let tilesN, let depth):
       let d = depth ?? 1
       return max(1, tilesM) * max(1, tilesN) * max(1, d) * 32
@@ -91,6 +103,7 @@ extension DispatchMode {
   var hasRendererFrameLoop: Bool {
     switch self {
     case .singleThreaded, .fixedWithFrameLoop: return true
+    case .cooperative(_, _, let own): return !own
     case .perFrame, .perFrameThreadgroup1, .perFrameScaled, .perFrameScaledThreadgroup1, .staticThreads, .selfManaged, .selfManagedThreads, .gemm, .gemmStaged:
       return false
     }
@@ -103,6 +116,7 @@ extension DispatchMode {
       return 1
     case .gemm: return 32
     case .gemmStaged(_, _, _, _, _, let tpg, _): return tpg
+    case .cooperative(let n, _, _): return n
     default: return nil
     }
   }
@@ -123,6 +137,7 @@ extension DispatchMode {
   var fixedThreadCount: Int? {
     switch self {
     case .fixedWithFrameLoop(let n), .selfManagedThreads(let n): return n
+    case .cooperative(let n, let groups, _): return n * groups
     default: return nil
     }
   }

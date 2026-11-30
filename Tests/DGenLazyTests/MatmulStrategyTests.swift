@@ -7,7 +7,7 @@ import XCTest
 /// (.none, .registerTiled, .threadgroupStaged) is exercised against a CPU
 /// reference matmul, and the emitted kernel source is grepped for the
 /// expected codegen signature.
-final class MatmulStrategyTests: XCTestCase {
+final class MatmulStrategyTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

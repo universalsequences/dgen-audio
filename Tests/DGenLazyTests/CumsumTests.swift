@@ -6,7 +6,7 @@ import XCTest
 /// Cumulative (prefix) sum along an axis. Inference-only op (no backward yet).
 /// The efficient O(N) building block for wide spectral smoothing on the C RT path
 /// (box filter = `cumsum[i+w] - cumsum[i-w]`), avoiding O(N·W) conv or O(N²) matmul.
-final class CumsumTests: XCTestCase {
+final class CumsumTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

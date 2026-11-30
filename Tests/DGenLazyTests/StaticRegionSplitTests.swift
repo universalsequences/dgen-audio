@@ -10,7 +10,7 @@ import XCTest
 /// parallel ranges, and splitStaticParallelRanges (which only accepted .sequential static items)
 /// gives each region its own N-thread kernel. Results must be unchanged and no static kernel may
 /// keep a large serial element loop.
-final class StaticRegionSplitTests: XCTestCase {
+final class StaticRegionSplitTests: DGenTestCase {
   override func tearDown() {
     unsetenv("DGEN_NO_STATIC_REGION_SPLIT")
     DGenConfig.maxFrameCount = DGenConfig.defaultFrameCount

@@ -6,7 +6,7 @@ import DGenHostSupport
 @testable import DGenLazy
 @testable import DGenLisp
 
-final class SpectralSchedulingTests: XCTestCase {
+final class SpectralSchedulingTests: DGenTestCase {
   func testStereoRoundTripWithSharedOutputFeedbackPreservesHopFramesAndScalarCadence() throws {
     let oldBackend = DGenConfig.backend
     let oldRate = DGenConfig.sampleRate

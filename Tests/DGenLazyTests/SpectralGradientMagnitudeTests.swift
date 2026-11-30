@@ -7,7 +7,7 @@ import XCTest
 /// spectral loss. Direction-only checks (see SpectralHopGradientTests) let a
 /// uniform (N*numBins)^1.5 attenuation of spectral gradients go unnoticed for a
 /// long time; this suite pins the actual scale.
-final class SpectralGradientMagnitudeTests: XCTestCase {
+final class SpectralGradientMagnitudeTests: DGenTestCase {
   private var frameCount = 256
   private var windowSize = 64
   private let sampleRate: Float = 2000.0

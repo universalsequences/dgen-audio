@@ -21,7 +21,7 @@ import XCTest
 ///     attenuation across successive hops.
 ///  3. The soothe attenuates the resonant tone — output energy is lower than a
 ///     bypass (identical pipeline, gain = 1).
-final class SootheSubstrateTests: XCTestCase {
+final class SootheSubstrateTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

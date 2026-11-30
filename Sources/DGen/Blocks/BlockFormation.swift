@@ -113,7 +113,7 @@ public func promoteFrameIndependentSumBlocks(_ blocks: inout [Block], graph: Gra
     switch op {
     case .sum,
       .constant,
-      .add, .sub, .div, .mul, .neg,
+      .add, .sub, .div, .mul, .neg, .detach,
       .abs, .sign, .sin, .cos, .tan, .atan, .tanh, .exp, .log, .log10, .sqrt,
       .atan2, .gt, .gte, .lte, .lt, .eq, .gswitch, .mix, .pow,
       .floor, .ceil, .round, .mod, .min, .max, .and, .or, .xor:
@@ -125,11 +125,16 @@ public func promoteFrameIndependentSumBlocks(_ blocks: inout [Block], graph: Gra
 
   for index in blocks.indices where blocks[index].frameOrder == .sequential {
     let nodeIds = blocks[index].nodes
-    guard let firstId = nodeIds.first,
-      let first = graph.nodes[firstId],
-      case .sum = first.op,
+    guard !nodeIds.isEmpty,
       nodeIds.allSatisfy({ id in graph.nodes[id].map { isPureScalarMath($0.op) } ?? false })
     else { continue }
+    let hasSum = nodeIds.contains {
+      if case .sum = graph.nodes[$0]?.op { return true }
+      return false
+    }
+    let isPureGradientScalar =
+      graph.lastForwardNodeId.map { lastFwd in nodeIds.allSatisfy { $0 > lastFwd } } ?? false
+    guard hasSum || isPureGradientScalar else { continue }
 
     blocks[index].frameOrder = .parallel
   }
@@ -148,7 +153,7 @@ public func promoteParallelBufferViewWriteBlocks(_ blocks: inout [Block], graph:
   func isPureScalarMath(_ op: LazyOp) -> Bool {
     switch op {
     case .constant,
-      .add, .sub, .div, .mul, .neg,
+      .add, .sub, .div, .mul, .neg, .detach,
       .abs, .sign, .sin, .cos, .tan, .atan, .tanh, .exp, .log, .log10, .sqrt,
       .atan2, .gt, .gte, .lte, .lt, .eq, .gswitch, .mix, .pow,
       .floor, .ceil, .round, .mod, .min, .max, .and, .or, .xor:
@@ -408,12 +413,22 @@ public func splitReduceBlocks(g: Graph, blocks: [Block]) -> [Block] {
   var splitBlocks: [Block] = []
 
   for block in blocks {
+    let blockNodeSet: Set<NodeID>? =
+      (block.frameOrder == .parallel && block.shape == nil && block.temporality == .frameBased)
+      ? Set(block.nodes) : nil
     let reductionOpIndex = block.nodes.firstIndex { nodeId in
       guard let node = g.nodes[nodeId] else { return false }
       if block.frameOrder == .sequential {
         // Scalar frame-loop blocks must stay intact for feedback/stateful ops,
         // except global reductions which must run once outside the frame loop.
         return isGlobalReductionOp(node.op)
+      }
+      // In a scalar perFrame parallel block (1 thread per frame, no thread scaling),
+      // a tensor->scalar `.sum` whose input tensor was already materialized in an
+      // earlier block loops strictly within thread `id` and needs no kernel split.
+      if let blockNodeSet, case .sum = node.op, g.nodeHopRate[nodeId] == nil,
+         let inId = node.inputs.first, !blockNodeSet.contains(inId) {
+        return false
       }
       return isReductionOp(node.op)
     }
@@ -506,6 +521,11 @@ public func bpttRecurrenceClosure(
     switch node.op {
     case .sum, .sumAxis, .memoryAccumulate, .tensorAccumulate:
       return true
+    // The GEMM pass's replacement for a weight-gradient tensorAccumulate
+    // (chunked partials over all frames, then a reduce) reads every frame's
+    // value: it can only run after the reverse loop, like the accumulate.
+    case .chunkPartialsReduceToCell, .gemmChunkPartials, .gemmStagedChunkPartials:
+      return true
     // Isolated-pass ops (spectral loss forward/backward, grad tapes) run in
     // their own kernels with dedicated scratch and dispatch shapes. They
     // materialize the upstream per-frame gradient before the recurrence; the
@@ -516,6 +536,7 @@ public func bpttRecurrenceClosure(
       .spectralLossFFTBatchedGradSpec, .spectralLossFFTBatchedGradIFFT,
       .spectralLossFFTBatchedGradRead, .spectralLossFFTBatchedGradRead2,
       .sampleGradWrite, .selectRowGradWrite, .peekGradWrite,
+      .bufferViewGradStore, .bufferViewGradRead,
       .temporalGradStore, .temporalGradRead:
       return true
     default:
@@ -569,12 +590,44 @@ public func bpttRecurrenceClosure(
   }
 
   // Ancestor closure over seeds + descendants, stopping at boundary nodes.
-  var stack = seeds + Array(descendants)
+  //
+  // A per-frame `sumAxis` is a boundary for the descendant walk (a param-grad
+  // reduction hanging off the carry is not recurrence), but NOT for the
+  // ancestor walk: anything a carry write depends on is recurrence by
+  // definition. A matmul inside the recurrence (audio-rate RNN,
+  // h[t] = f(h[t-1] @ W)) puts `sumAxis(grad_z * W)` between the carry read
+  // and the carry write; cutting there scattered the reverse recurrence across
+  // forward-ordered blocks and silently truncated BPTT.
+  func isAncestorBoundary(_ id: NodeID) -> Bool {
+    if case .sumAxis = g.nodes[id]?.op { return false }
+    return isBoundary(id)
+  }
+  // Only nodes that read the carry ring directly must run inside the reverse
+  // loop (outside it they would see just the final frame's carry). Other
+  // descendants are taps that only feed boundaries (e.g. per-frame weight
+  // gradients feeding a tensorAccumulate): they read the closure's per-frame
+  // outputs from frame-aware cells in later blocks. Kept in the loop, a matmul
+  // weight-gradient tap stored its [B, K, N] broadcast and product for every
+  // frame (the broadcast is rematerialized for outside readers below).
+  // `DGEN_BPTT_KEEP_TAPS=1` restores the old, wider closure.
+  // A pure view of the carry is still the carry ring: its readers need the
+  // loop too, so follow views when collecting direct readers.
+  var directReaders: [NodeID] = []
+  var readerStack = carryReads
+  var seenReaders = Set<NodeID>()
+  while let id = readerStack.popLast() {
+    for consumer in consumers[id] ?? [] where !isBoundary(consumer) && seenReaders.insert(consumer).inserted {
+      directReaders.append(consumer)
+      if let op = g.nodes[consumer]?.op, op.isViewOnly || op.isMemorylessView { readerStack.append(consumer) }
+    }
+  }
+  let roots = DGenBPTTConfig.keepTaps ? Array(descendants) : directReaders
+  var stack = seeds + roots
   var closure = Set<NodeID>()
   while let id = stack.popLast() {
     guard closure.insert(id).inserted else { continue }
     guard let node = g.nodes[id] else { continue }
-    for dep in valueDeps(node) where dep > lastForwardId && !isBoundary(dep) {
+    for dep in valueDeps(node) where dep > lastForwardId && !isAncestorBoundary(dep) {
       stack.append(dep)
     }
   }
@@ -610,8 +663,9 @@ public func consolidateTensorBPTTBackwardBlocks(g: Graph, blocks: [Block], ctx: 
 /// block qualifies for the detached reverse-loop wrap and the recurrence is
 /// silently severed.
 func consolidateIsolatedBPTTBackwardBlocks(
-  g: Graph, blocks: [Block], ctx: IRContext, carryCells: Set<CellID>
+  g: Graph, blocks inputBlocks: [Block], ctx: IRContext, carryCells: Set<CellID>
 ) -> [Block] {
+  var blocks = inputBlocks
   let debug = ProcessInfo.processInfo.environment["DGEN_DEBUG_BPTT_SPLIT"] != nil
   guard let lastForwardId = g.lastForwardNodeId, !carryCells.isEmpty else {
     return blocks
@@ -707,6 +761,72 @@ func consolidateIsolatedBPTTBackwardBlocks(
     }
     closure.subtract(evicted)
     guard !closure.isEmpty else { return blocks }
+  }
+
+  // Rematerialize broadcasts for taps. A broadcast (expandAxis/expand/expandView)
+  // inside the recurrence that is ALSO read outside it would be stored for every
+  // frame so the outside reader can see it. For an RNN this is the matmul
+  // adjoint's expandAxis(dz) [B, K, N], shared by dh (recurrence) and the weight
+  // gradient tap: ~K x more storage than dz itself. A broadcast is pure index
+  // math, so outside readers get their own clone reading the (small, already
+  // per-frame) source instead. DGEN_BPTT_NO_REMAT=1 disables this.
+  var rematFirstUser: [NodeID: NodeID] = [:]
+  if DGenBPTTConfig.rematerializeBroadcasts {
+    // Readers of the carry ring (or a view of it) must stay in the loop, so a
+    // broadcast over the carry itself is never cloned outside.
+    func readsCarry(_ id: NodeID) -> Bool {
+      var cur = id
+      while let n = g.nodes[cur] {
+        if case .memoryRead(let c) = n.op, carryCells.contains(c) { return true }
+        guard n.op.isViewOnly || n.op.isMemorylessView, let next = n.inputs.first else { return false }
+        cur = next
+      }
+      return false
+    }
+    var outsideUsers: [NodeID: [NodeID]] = [:]
+    for id in g.nodes.keys.sorted() where id > lastForwardId && !closure.contains(id) {
+      guard let node = g.nodes[id] else { continue }
+      for input in node.inputs where closure.contains(input) {
+        outsideUsers[input, default: []].append(id)
+      }
+    }
+    var blockOf: [NodeID: Int] = [:]
+    for (bi, block) in blocks.enumerated() { for id in block.nodes { blockOf[id] = bi } }
+    for src in outsideUsers.keys.sorted() {
+      guard let node = g.nodes[src] else { continue }
+      switch node.op {
+      case .expandAxis, .expand, .expandView: break
+      default: continue
+      }
+      if node.inputs.contains(where: readsCarry) { continue }
+      // One clone per block, inserted before the first of its users there.
+      var usersByBlock: [Int: [NodeID]] = [:]
+      for user in outsideUsers[src] ?? [] {
+        if let bi = blockOf[user] { usersByBlock[bi, default: []].append(user) }
+      }
+      for bi in usersByBlock.keys.sorted() {
+        let users = usersByBlock[bi]!
+        guard let pos = users.compactMap({ blocks[bi].nodes.firstIndex(of: $0) }).min(),
+          let firstUser = users.min()
+        else { continue }
+        let clone = g.n(node.op, node.inputs, shape: node.shape)
+        TensorOutputBindingPass.bindTensorOutputsAndReserveLazyCells(graph: g, sortedNodes: [clone])
+        g.bpttRematClones[clone] = src
+        rematFirstUser[clone] = firstUser
+        blocks[bi].nodes.insert(clone, at: pos)
+        blockOf[clone] = bi
+        for user in users {
+          guard let old = g.nodes[user] else { continue }
+          var rewired = Node(id: user, op: old.op, inputs: old.inputs.map { $0 == src ? clone : $0 })
+          rewired.temporalDependencies = old.temporalDependencies.map { $0 == src ? clone : $0 }
+          rewired.shape = old.shape
+          g.nodes[user] = rewired
+        }
+      }
+      if debug {
+        print("BPTT-CONSOLIDATE rematerialized \(node.op) \(src) for \(usersByBlock.count) outside block(s)")
+      }
+    }
   }
 
   // Forward nodes whose values the closure consumes: the consolidated block
@@ -934,9 +1054,26 @@ func consolidateIsolatedBPTTBackwardBlocks(
     for nodeId in fragment.nodes { tailFragmentOf[nodeId] = i }
   }
   var tail: [Block] = []
-  for nodeId in tailFragments.flatMap({ $0.nodes }).sorted() {
+  // A GEMM always gets a segment to itself, as initial block formation gave
+  // it (self-dispatched variants own their grid; gemmSmall its element loop).
+  func isGemm(_ id: NodeID) -> Bool {
+    guard let op = g.nodes[id]?.op else { return false }
+    if case .gemmSmall = op { return true }
+    return op.isSelfDispatchedGemm
+  }
+  // Rematerialized broadcast clones carry fresh NodeIDs higher than their
+  // users; sort them immediately ahead of their first user so tail ordering
+  // never schedules a consumer before its clone.
+  let sortedTailNodes = tailFragments.flatMap({ $0.nodes }).sorted { a, b in
+    let ka = rematFirstUser[a].map { ($0, 0, a) } ?? (a, 1, a)
+    let kb = rematFirstUser[b].map { ($0, 0, b) } ?? (b, 1, b)
+    return ka < kb
+  }
+  for nodeId in sortedTailNodes {
     guard let fragmentIdx = tailFragmentOf[nodeId] else { continue }
-    if var last = tail.last, tailFragmentOf[last.nodes.last ?? -1] == fragmentIdx {
+    if var last = tail.last, tailFragmentOf[last.nodes.last ?? -1] == fragmentIdx,
+      !isGemm(nodeId), !isGemm(last.nodes.last ?? -1)
+    {
       last.nodes.append(nodeId)
       tail[tail.count - 1] = last
     } else {
@@ -945,6 +1082,20 @@ func consolidateIsolatedBPTTBackwardBlocks(
       segment.shape = tailFragments[fragmentIdx].shape
       segment.temporality = tailFragments[fragmentIdx].temporality
       segment.tensorIndex = tailFragments[fragmentIdx].tensorIndex
+      if let op = g.nodes[nodeId]?.op {
+        if op.isSelfDispatchedGemm {
+          segment.shape = nil
+        } else if case .gemmSmall(let M, let N, _, _, _) = op {
+          segment.shape = [M, N]
+          segment.tensorIndex = ctx.useVariable(src: nil)
+        } else if rematFirstUser[nodeId] != nil,
+          case .tensor(let cloneShape)? = g.nodes[nodeId]?.shape,
+          segment.shape != nil, segment.shape != cloneShape
+        {
+          segment.shape = cloneShape
+          segment.tensorIndex = ctx.useVariable(src: nil)
+        }
+      }
       tail.append(segment)
     }
   }

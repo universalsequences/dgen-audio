@@ -19,6 +19,8 @@ extension UOp {
         switch op {
         case let .blockGateTest(value, varying):
             opStr = "blockGateTest(\(value), frameVarying: \(varying))"
+        case let .circuitNewton(spec, ins, _):
+            opStr = "circuitNewton(P=\(spec.distinctPorts), R=\(spec.rawPorts), iters=\(spec.iterations), ins=\(ins.count))"
         case let .frameGateTest(value):
             opStr = "frameGateTest(\(value))"
         case let .add(a, b):
@@ -215,6 +217,8 @@ extension UOp {
             opStr = "\(ANSI.cyan)threadgroupWrite\(ANSI.reset)(scratch=\(scratchId), \(offset), \(value))"
         case .threadgroupBarrier:
             opStr = "\(ANSI.magenta)threadgroupBarrier\(ANSI.reset)"
+        case .threadgroupDeviceBarrier:
+            opStr = "\(ANSI.magenta)threadgroupDeviceBarrier\(ANSI.reset)"
         case .threadIndexInThreadgroup:
             opStr = "\(ANSI.magenta)tidInThreadgroup\(ANSI.reset)"
         case .simdgroupIndexInThreadgroup:

@@ -25,7 +25,7 @@ import XCTest
 /// A plain FDTD membrane (tensor-history pair + conv2d + scalar exciter) is
 /// exact at every block size — `testControl_PlainMembrane` proves the harness —
 /// so each failing test isolates exactly one construct.
-final class MultiFrameBlockEquivalenceTests: XCTestCase {
+final class MultiFrameBlockEquivalenceTests: DGenTestCase {
   private var tempDir: URL!
 
   override func setUpWithError() throws {

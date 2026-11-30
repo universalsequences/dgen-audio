@@ -6,7 +6,7 @@ import XCTest
 /// A forward `realize()` issued after `backward()` on the same lazy graph
 /// (the train-then-preview loop every trainer uses) must render the current
 /// parameter values, however many times it is repeated.
-final class RealizeAfterBackwardTests: XCTestCase {
+final class RealizeAfterBackwardTests: DGenTestCase {
   let frames = 256
   let updated: [Float] = [1, 1, 1, -1, -1, -1]
 

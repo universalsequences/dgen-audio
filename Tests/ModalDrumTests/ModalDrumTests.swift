@@ -4,7 +4,7 @@ import XCTest
 
 @testable import ModalDrum
 
-final class ModalDrumTests: XCTestCase {
+final class ModalDrumTests: DGenTestCase {
   func testFrequencyGridIsLogSpacedAndFixed() {
     let grid = modalFrequencyGrid(count: 32)
     XCTAssertEqual(grid.first!, 120, accuracy: 1e-4)

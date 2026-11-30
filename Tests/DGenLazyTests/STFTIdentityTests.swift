@@ -12,7 +12,7 @@ import XCTest
 /// The comparison allows fixed delay and gain, then asserts the remaining error
 /// is small. That catches the audible "robotic" failure mode without depending
 /// on exact OLA gain or latency conventions.
-final class STFTIdentityTests: XCTestCase {
+final class STFTIdentityTests: DGenTestCase {
   private let n = 512
   private let hop = 128
   private let frames = 8192

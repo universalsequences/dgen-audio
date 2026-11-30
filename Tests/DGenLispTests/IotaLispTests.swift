@@ -3,7 +3,7 @@ import XCTest
 
 @testable import DGenLisp
 
-final class IotaLispTests: XCTestCase {
+final class IotaLispTests: DGenTestCase {
   private var tempDir: URL!
 
   override func setUpWithError() throws {

@@ -8,7 +8,7 @@ import XCTest
 /// the scalar seed, so shape inference failed ("requires two matching 2D tensor inputs").
 /// This is the chain-rule term a two-pass trainer uses to push a frame-summed dL/du
 /// through a static decoder.
-final class StaticSumOfMulMatmulGradientTests: XCTestCase {
+final class StaticSumOfMulMatmulGradientTests: DGenTestCase {
   override func tearDown() {
     DGenConfig.maxFrameCount = DGenConfig.defaultFrameCount
     super.tearDown()

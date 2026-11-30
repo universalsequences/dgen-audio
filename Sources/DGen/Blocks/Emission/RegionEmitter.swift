@@ -13,7 +13,9 @@ import Foundation
 /// - Returns: UOps for exactly one region.
 private func emitRegion(
   _ region: EmissionRegion, ctx: IRContext, g: Graph,
-  parallelElemIdx: Lazy? = nil, splittableRange: Bool = false, allowMatVec: Bool = false
+  parallelElemIdx: Lazy? = nil, splittableRange: Bool = false, allowMatVec: Bool = false,
+  cooperative: (tid: Lazy, group: Lazy, threads: Int, groups: Int)? = nil,
+  barrierAfter: Bool = true
 ) throws -> [UOp] {
   var uops: [UOp] = []
 
@@ -97,7 +99,26 @@ private func emitRegion(
         }
       }
 
-      if !region.isConvOnly {
+      // Cooperative threadgroup: for (k < ceil(n/T)) { e = k*T + tid; if (e < n) {...} }
+      // The trip count is uniform so every thread reaches the region barrier.
+      var elemIndex: Lazy = elemVar
+      var coopIf = false
+      if let coop = cooperative, !region.isConvOnly, !asRange {
+        // Lane groups: this threadgroup owns a contiguous 1/groups slice.
+        let slice = coop.groups > 1 ? elementCount / coop.groups : elementCount
+        let trips = (slice + coop.threads - 1) / coop.threads
+        uops.append(UOp(op: .beginForLoop(elemVar, .constant(0, Float(trips))), value: elemVar))
+        let b = IRBuilder(ctx: ctx, nodeId: activeTensorNodes[0])
+        let local = b.value(elemVar, scalarType: .int) * b.intConstant(coop.threads)
+          + b.value(coop.tid, scalarType: .int)
+        let inRange = local < b.intConstant(slice)
+        let e = coop.groups > 1
+          ? b.value(coop.group, scalarType: .int) * b.intConstant(slice) + local : local
+        b.ops.append(UOp(op: .beginIf(inRange.lazy), value: ctx.useVariable(src: nil)))
+        uops.append(contentsOf: b.ops)
+        elemIndex = e.lazy
+        coopIf = true
+      } else if !region.isConvOnly {
         let beginLoop = UOp(
           op: asRange ? .beginParallelRange(elementCount, 1) : .beginForLoop(elemVar, .constant(0, Float(elementCount))),
           value: elemVar
@@ -109,7 +130,7 @@ private func emitRegion(
       defer { ctx.matVecPrecomputedNodes.subtract(precomputed) }
 
       for nodeId in activeTensorNodes {
-        ctx.tensorIndices[nodeId] = elemVar
+        ctx.tensorIndices[nodeId] = elemIndex
         if let node = g.nodes[nodeId] {
           for uop in try node.op.emit(ctx: ctx, g: g, nodeId: nodeId) {
             var typedUop = uop
@@ -119,6 +140,9 @@ private func emitRegion(
         }
       }
 
+      if coopIf {
+        uops.append(UOp(op: .endIf, value: ctx.useVariable(src: nil)))
+      }
       if !region.isConvOnly {
         let endLoop = asRange ? UOp(op: .endParallelRange, value: ctx.useVariable(src: nil)) : UOp(op: .endLoop, value: .empty)
         uops.append(endLoop)
@@ -133,6 +157,9 @@ private func emitRegion(
 
   if region.hopCounter != nil {
     uops.append(UOp(op: .endHopCheck, value: .empty))
+  }
+  if cooperative != nil && barrierAfter {
+    uops.append(UOp(op: .threadgroupDeviceBarrier, value: .empty))
   }
 
   ctx.clearTensorRegisters()
@@ -281,6 +308,8 @@ public func emitScalarBlockWithShapeTransitions(
   transitions: [(nodeIndex: Int, shape: [Int])],
   backend: Backend = .c,
   laneParallel: Bool = false,
+  cooperativeThreads: Int? = nil,
+  cooperativeGroups: Int = 1,
   index: BlockDependencyIndex? = nil
 ) throws -> [UOp] {
   // Reset per-block sumAxis fusion metadata; detection repopulates it for this block.
@@ -313,6 +342,23 @@ public func emitScalarBlockWithShapeTransitions(
   // StatefulTensorParallelPolicy.laneParallelizable) and run redundantly per
   // thread. The frame index intentionally stays un-overridden so frame-aware
   // tensor reads/writes resolve to the enclosing loop variable.
+  // Cooperative threadgroup recurrence: strided region loops + barriers.
+  if let threads = cooperativeThreads, backend == .metal {
+    let setup = IRBuilder(ctx: ctx, nodeId: block.nodes[block.nodes.count - 1])
+    let tid = setup.threadIndexInThreadgroup()
+    // Grid id = group * threads + tid (one threadgroup per lane group).
+    let group = setup.threadIndex() / setup.intConstant(threads)
+    var uops: [UOp] = setup.ops
+    let needBarrier = cooperativeBarrierPlan(regions: regions, block: block, g: g)
+    for (i, region) in regions.enumerated() {
+      uops += try emitRegion(
+        region, ctx: ctx, g: g,
+        cooperative: (tid.lazy, group.lazy, threads, cooperativeGroups),
+        barrierAfter: needBarrier[i])
+    }
+    return uops
+  }
+
   if laneParallel, backend == .metal {
     let setup = IRBuilder(ctx: ctx, nodeId: block.nodes[block.nodes.count - 1])
     let laneIdx = setup.threadIndex()
@@ -394,3 +440,96 @@ public func emitScalarBlockWithShapeTransitions(
   }
   return uops
 }
+
+/// Which cooperative regions need a barrier after them.
+///
+/// Thread t owns the same element indices in every region of the same shape
+/// (same slice, same stride), so a region that reads earlier in-block tensors
+/// only elementwise at its own index reads values its own thread wrote — no
+/// cross-thread hazard, no barrier. A barrier is kept before any region that
+/// changes shape, has scalar nodes, or contains a node that can read another
+/// element (views, broadcasts, reductions, gathers, internally iterating ops),
+/// and always after the last region (the frame boundary: next frame's reads of
+/// history state may be cross-element).
+func cooperativeBarrierPlan(regions: [EmissionRegion], block: Block, g: Graph) -> [Bool] {
+  guard !regions.isEmpty else { return [] }
+  let inBlock = Set(block.nodes)
+  func shape(_ id: NodeID) -> [Int]? {
+    if case .tensor(let s)? = g.nodes[id]?.shape { return s }
+    return nil
+  }
+  // Scalar nodes are pure values each thread computes redundantly (the
+  // cooperative audit rejects scalar state/writes); they are safe as long as
+  // they read no in-block TENSOR (that would be a cross-element read).
+  func scalarsLocal(_ region: EmissionRegion) -> Bool {
+    for id in region.scalarNodes {
+      guard let node = g.nodes[id] else { return false }
+      for input in node.inputs where inBlock.contains(input) && shape(input) != nil { return false }
+    }
+    return true
+  }
+  func elementLocal(_ region: EmissionRegion) -> Bool {
+    func no(_ why: String) -> Bool {
+      if DGenCooperativeConfig.debugBarriers { print("[barrier]   not local: \(why)") }
+      return false
+    }
+    if !scalarsLocal(region) { return no("scalar reads tensor") }
+    if region.isConvOnly || region.isSkipped { return no("conv/skip") }
+    for id in region.tensorNodes {
+      guard let node = g.nodes[id] else { return false }
+      if shape(id) != region.shape { return no("node \(id) \(node.op) shape \(shape(id) ?? []) != region") }
+      switch node.op {
+      case _ where node.op.isViewOnly || node.op.isMemorylessView:
+        return no("view \(node.op)")
+      case .expand, .expandAxis,
+        .sum, .sumAxis, .maxAxis, .meanAxis, .sumMulAxis0, .mse,
+        .peek, .selectRow, .sampleInline, .gather, .cumsum, .conv1d, .conv2d:
+        return no("op \(node.op)")
+      case .tensorRef, .seq:
+        break
+      default:
+        if node.op.emitsInternalIteration { return no("iterating op \(node.op)") }
+      }
+      for input in node.inputs where inBlock.contains(input) {
+        guard let inNode = g.nodes[input] else { return false }
+        if inNode.op.isViewOnly || inNode.op.isMemorylessView {
+          return no("view input \(input) \(inNode.op) of \(node.op)")
+        }
+        if let s = shape(input), s != region.shape { return no("input \(input) \(inNode.op) shape \(s) of \(node.op)") }
+      }
+    }
+    return true
+  }
+  if !DGenCooperativeConfig.barrierElision {
+    return [Bool](repeating: true, count: regions.count)
+  }
+  var plan = [Bool](repeating: true, count: regions.count)
+  // A barrier after region i may be dropped only when the tensor regions on
+  // both sides of it are element-local at the same shape: the next region
+  // reads only what its own thread wrote (no read-after-write race), and the
+  // previous one read only its own elements, so the next region's writes
+  // cannot clobber a value another thread is still reading (no
+  // write-after-read race). Pure scalar regions are transparent.
+  var lastTensor: EmissionRegion? = regions[0].tensorNodes.isEmpty ? nil : regions[0]
+  for i in 0..<(regions.count - 1) {
+    let next = regions[i + 1]
+    if next.tensorNodes.isEmpty {
+      if scalarsLocal(next) && !next.isConvOnly { plan[i] = false }
+      continue
+    }
+    if let prev = lastTensor {
+      if prev.shape == next.shape && elementLocal(prev) && elementLocal(next) { plan[i] = false }
+    } else if elementLocal(next) {
+      plan[i] = false
+    }
+    lastTensor = next
+  }
+  if DGenCooperativeConfig.debugBarriers && regions.count > 1 {
+    for (i, r) in regions.enumerated() {
+      let ops = r.tensorNodes.prefix(4).compactMap { g.nodes[$0].map { "\($0.op)".prefix(18) } }
+      print("[barrier] r\(i) shape \(r.shape) scalars \(r.scalarNodes.count) tensors \(r.tensorNodes.count) barrier=\(plan[i]) \(ops)")
+    }
+  }
+  return plan
+}
+

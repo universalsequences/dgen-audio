@@ -6,7 +6,7 @@ import XCTest
 /// R2 piece 1 (docs/DDSP_REVIVAL_SPEC.md): the time-varying frequency-sampled
 /// noise branch. Covers both halves of the claim — that the operator filters
 /// as advertised, and that audio error can train its per-frame magnitudes.
-final class FilteredNoiseFDTrajectoryTests: XCTestCase {
+final class FilteredNoiseFDTrajectoryTests: DGenTestCase {
   private let fftSize = 64
   private let hop = 16
   private let frameCount = 1024

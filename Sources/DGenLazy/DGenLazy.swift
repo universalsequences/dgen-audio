@@ -53,6 +53,55 @@ public enum DGenConfig {
 
     /// Enable buffer liveness analysis and reuse to reduce memory allocations
     public static var enableBufferReuse: Bool = true
+
+    /// Every setting above, captured so a caller (a test harness) can put
+    /// them back after changing any of them.
+    public struct Snapshot {
+        let backend: Backend
+        let sampleRate: Float
+        let defaultFrameCount: Int
+        let maxFrameCount: Int
+        let metalKernelsPerCommandBuffer: Int
+        let kernelOutputPath: String?
+        let debug: Bool
+        let gemmStrategy: GEMMStrategy
+        let enableBufferReuse: Bool
+        let cooperativeEnabled: Bool
+        let cooperativeLaneGroups: Bool
+        let cooperativeBarrierElision: Bool
+        let bpttKeepTaps: Bool
+        let bpttRematerializeBroadcasts: Bool
+    }
+
+    public static func snapshot() -> Snapshot {
+        Snapshot(
+            backend: backend, sampleRate: sampleRate, defaultFrameCount: defaultFrameCount,
+            maxFrameCount: maxFrameCount, metalKernelsPerCommandBuffer: metalKernelsPerCommandBuffer,
+            kernelOutputPath: kernelOutputPath, debug: debug, gemmStrategy: gemmStrategy,
+            enableBufferReuse: enableBufferReuse,
+            cooperativeEnabled: DGenCooperativeConfig.enabled,
+            cooperativeLaneGroups: DGenCooperativeConfig.laneGroups,
+            cooperativeBarrierElision: DGenCooperativeConfig.barrierElision,
+            bpttKeepTaps: DGenBPTTConfig.keepTaps,
+            bpttRematerializeBroadcasts: DGenBPTTConfig.rematerializeBroadcasts)
+    }
+
+    public static func restore(_ s: Snapshot) {
+        backend = s.backend
+        sampleRate = s.sampleRate
+        defaultFrameCount = s.defaultFrameCount
+        maxFrameCount = s.maxFrameCount
+        metalKernelsPerCommandBuffer = s.metalKernelsPerCommandBuffer
+        kernelOutputPath = s.kernelOutputPath
+        debug = s.debug
+        gemmStrategy = s.gemmStrategy
+        enableBufferReuse = s.enableBufferReuse
+        DGenCooperativeConfig.enabled = s.cooperativeEnabled
+        DGenCooperativeConfig.laneGroups = s.cooperativeLaneGroups
+        DGenCooperativeConfig.barrierElision = s.cooperativeBarrierElision
+        DGenBPTTConfig.keepTaps = s.bpttKeepTaps
+        DGenBPTTConfig.rematerializeBroadcasts = s.bpttRematerializeBroadcasts
+    }
 }
 
 // MARK: - Type Aliases for Convenience

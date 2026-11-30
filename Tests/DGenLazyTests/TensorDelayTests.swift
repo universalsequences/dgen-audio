@@ -10,7 +10,7 @@ import XCTest
 /// delay of `d` samples then satisfies `out[n] == input[n - d]` for `n >= d`
 /// and `0` before that (cells are zero-initialized) — no cross-implementation
 /// alignment assumptions needed.
-final class TensorDelayTests: XCTestCase {
+final class TensorDelayTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

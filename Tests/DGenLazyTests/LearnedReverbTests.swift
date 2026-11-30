@@ -17,7 +17,7 @@ import XCTest
 ///  3. Known-IR recovery: dry audio rendered through a fixed synthetic IR
 ///     (echoes + exponential decay); the IR is recovered as a trainable
 ///     parameter from the wet audio via multi-scale spectral loss.
-final class LearnedReverbTests: XCTestCase {
+final class LearnedReverbTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

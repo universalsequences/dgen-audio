@@ -3,7 +3,7 @@ import XCTest
 @testable import DGen
 @testable import DGenLazy
 
-final class GatherTests: XCTestCase {
+final class GatherTests: DGenTestCase {
   override func setUpWithError() throws {
     try super.setUpWithError()
     DGenConfig.backend = .c

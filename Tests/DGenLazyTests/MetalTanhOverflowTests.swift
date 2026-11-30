@@ -5,7 +5,7 @@ import XCTest
 
 /// Metal compiles with fast math, under which metal::tanh returned 0 at 44
 /// and NaN above, e.g. a tanh saturator fed a loud training render.
-final class MetalTanhOverflowTests: XCTestCase {
+final class MetalTanhOverflowTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.backend = .metal

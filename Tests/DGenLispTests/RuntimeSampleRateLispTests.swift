@@ -3,7 +3,7 @@ import XCTest
 
 @testable import DGenLisp
 
-final class RuntimeSampleRateLispTests: XCTestCase {
+final class RuntimeSampleRateLispTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     // `backend` is process-wide and later suites read it without setting it;

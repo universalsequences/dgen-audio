@@ -7,7 +7,7 @@ import XCTest
 
 /// `and`/`or`/`xor`/`not` treat any nonzero input as true and yield 1.0/0.0,
 /// matching the comparison operators, in every numeric domain.
-final class LogicOpsLispTests: XCTestCase {
+final class LogicOpsLispTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.backend = .c

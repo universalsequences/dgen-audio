@@ -5,7 +5,7 @@ import XCTest
 @testable import DGenLazy
 @testable import DGenLisp
 
-final class EventHoldTests: XCTestCase {
+final class EventHoldTests: DGenTestCase {
   private var savedConfig: (Backend, Float, Int)!
 
   override func setUpWithError() throws {

@@ -140,6 +140,12 @@ extension LazyOp {
           operator: "neg", expected: 1, actual: inputs.count)
       }
       try emitUnaryOp(b: b, g: g, node: node, inputs: inputs) { b.neg($0) }
+    case .detach:
+      guard inputs.count == 1 else {
+        throw DGenError.insufficientInputs(
+          operator: "detach", expected: 1, actual: inputs.count)
+      }
+      try emitUnaryOp(b: b, g: g, node: node, inputs: inputs) { $0 }
     case .cos:
       guard inputs.count == 1 else {
         throw DGenError.insufficientInputs(
@@ -256,6 +262,28 @@ extension LazyOp {
         try b.readInput(node, inputs, at: $0)
       }
       try b.writeOutput(node, b.selector(mode, options))
+    case .circuitNewton(let spec):
+      let inputVals = try inputs.indices.map { try b.readInput(node, inputs, at: $0).lazy }
+      let outVar0 = ctx.useVariable(src: nodeId)
+      var extraVars: [Lazy] = []
+      var extraVarIds: [VarID] = []
+      for _ in 1..<spec.distinctPorts {
+        let v = ctx.useVariable(src: nil)
+        extraVars.append(v)
+        if case .variable(let vid, _) = v { extraVarIds.append(vid) }
+      }
+      b.ops.append(UOp(op: .circuitNewton(spec, inputVals, extraVarIds), value: outVar0))
+      ctx.circuitNewtonOutputs[nodeId] = [outVar0] + extraVars
+      try b.writeOutput(node, b.value(outVar0))
+    case .circuitNewtonPort(let portIndex):
+      guard let newtonNodeId = node.inputs.first,
+        let outs = ctx.circuitNewtonOutputs[newtonNodeId],
+        portIndex >= 0 && portIndex < outs.count
+      else {
+        throw DGenError.insufficientInputs(
+          operator: "circuitNewtonPort", expected: 1, actual: inputs.count)
+      }
+      try b.writeOutput(node, b.value(outs[portIndex]))
     case .modulatedParam(let mode, let minValue, let maxValue, let baseCellId, let activeCellId, let lanes):
       guard inputs.count == 1 else {
         throw DGenError.insufficientInputs(

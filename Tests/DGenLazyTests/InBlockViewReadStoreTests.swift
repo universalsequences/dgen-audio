@@ -8,7 +8,7 @@ import XCTest
 /// a different base element and reads it from memory. Found building
 /// Examples/ModalKickAD (per-lane "spread about the sub's log f" knob): on the C
 /// backend `log(x).shrink(col 0).expand([B, K])` read the clock phasor's frame buffer.
-final class InBlockViewReadStoreTests: XCTestCase {
+final class InBlockViewReadStoreTests: DGenTestCase {
   let frames = 16
 
   override func setUp() {

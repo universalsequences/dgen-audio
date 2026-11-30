@@ -7,7 +7,7 @@ import XCTest
 /// into a constant matmul. Because `sampleRow` is a convex combination and
 /// linear operators commute with convex combinations, that rearrangement is
 /// exact — not an approximation. These tests hold it to that claim.
-final class SpectralFilterHoistTests: XCTestCase {
+final class SpectralFilterHoistTests: DGenTestCase {
   private let fftSize = 64
   private let hop = 16
   private let frameCount = 1024

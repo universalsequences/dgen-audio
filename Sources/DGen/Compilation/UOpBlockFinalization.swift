@@ -147,6 +147,9 @@ extension UOpBlockFinalization {
       let bpttLane = StatefulTensorParallelPolicy.decideDetachedBPTTBackward(
         block: block, graph: graph, backend: backend)
       if bpttLane.enabled { return .selfManagedThreads(bpttLane.tensorSize) }
+      let coop = StatefulTensorParallelPolicy.decideCooperative(
+        block: block, graph: graph, backend: backend)
+      if coop.enabled { return .cooperative(threads: coop.tensorSize, groups: coop.groups, ownFrameLoop: true) }
       return .selfManaged
     }
 
@@ -188,6 +191,12 @@ extension UOpBlockFinalization {
       return .perFrameScaled(scale)
     }
 
-    return frameOrder.isSequential ? .singleThreaded : .perFrame
+    if frameOrder.isSequential {
+      let coop = StatefulTensorParallelPolicy.decideCooperative(
+        block: block, graph: graph, backend: backend)
+      if coop.enabled { return .cooperative(threads: coop.tensorSize, groups: coop.groups, ownFrameLoop: false) }
+      return .singleThreaded
+    }
+    return .perFrame
   }
 }

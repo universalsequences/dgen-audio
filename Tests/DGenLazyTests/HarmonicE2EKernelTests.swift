@@ -4,7 +4,7 @@ import XCTest
 @testable import DGenLazy
 @testable import HarmonicE2E
 
-final class HarmonicE2EKernelTests: XCTestCase {
+final class HarmonicE2EKernelTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.sampleRate = 24_000.0

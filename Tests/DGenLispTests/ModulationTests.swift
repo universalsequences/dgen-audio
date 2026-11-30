@@ -2,7 +2,7 @@ import XCTest
 @testable import DGenLisp
 import DGenLazy
 
-final class ModulationTests: XCTestCase {
+final class ModulationTests: DGenTestCase {
     private func flattenAtoms(_ nodes: [ASTNode]) -> [String] {
         var atoms: [String] = []
 

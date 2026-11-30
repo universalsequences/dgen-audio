@@ -11,7 +11,7 @@ import XCTest
 /// fix that made frame-aware reads of VIEW tensors (axis reductions,
 /// expandAxis, tensorAccumulate) walk their transform chain instead of
 /// indexing base storage flat.
-final class StaticTensorFrameGradProbeTests: XCTestCase {
+final class StaticTensorFrameGradProbeTests: DGenTestCase {
   private let frameCount = 64
   private let N = 8
 

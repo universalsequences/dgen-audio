@@ -3,7 +3,7 @@ import XCTest
 @testable import DGenLazy
 
 /// Simple audio synthesis tests — generate and export WAV files for listening
-final class AudioFileTests: XCTestCase {
+final class AudioFileTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

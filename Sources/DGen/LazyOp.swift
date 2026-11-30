@@ -279,6 +279,10 @@ public enum LazyOp {
     gradWriteCell: CellID, rowIdxCell: CellID, gradCell: CellID, numRows: Int, numCols: Int,
     maxFrameCount: Int)
   case selector  // selector(mode, options[])
+  /// Converging inline Newton solver over a circuit's nonlinear device ports (detached).
+  case circuitNewton(CircuitNewtonSpec)
+  /// Reads port `k` (1..<P) produced by the immediately preceding `.circuitNewton`.
+  case circuitNewtonPort(Int)
   /// Host-routed modulation destination. Inputs are:
   /// [baseParam].
   /// Scalar parameter cells are loaded as lane-uniform values so the same op is
@@ -374,11 +378,12 @@ public enum LazyOp {
 
   // bufferViewGradStore: store per-frame tensor gradient to frame-indexed memory
   case bufferViewGradStore(gradCell: CellID, windowSize: Int)
-  // bufferViewGradRead: sum overlapping window contributions → scalar gradient
-  case bufferViewGradRead(gradCell: CellID, windowSize: Int)
+  // bufferViewGradRead: sum overlapping window contributions → scalar (lanes == 1) or [lanes] gradient
+  case bufferViewGradRead(gradCell: CellID, windowSize: Int, lanes: Int = 1)
 
   // Gradient-specific operations (used by Gradients.swift)
   case neg  // Unary negation: -x
+  case detach  // Stop-gradient: identity forward, no gradient flows to the input
   case expand(Shape)  // Broadcast scalar to tensor shape (sum backward)
   case expandAxis(Shape, Int)  // Broadcast along a specific axis (sumAxis backward)
   case gradDeterministicPhasor  // Gradient for deterministic phasor
@@ -510,7 +515,7 @@ public enum LazyOp {
       .acceleratedFFT, .acceleratedIFFT,
       .phaseVocoderPitchShift,
       .overlapAdd, .overlapAddGradStore, .overlapAddGradGather,
-      .bufferViewGradStore, .bufferViewGradRead,
+      .bufferViewGradStore,
       .temporalGradStore, .temporalGradScan,
       .partitionedSpectralConvolve,
       .tensorNoise,
@@ -528,6 +533,8 @@ public enum LazyOp {
       .spectralLossFFTBatchedGradSpec, .spectralLossFFTBatchedGradIFFT,
       .spectralLossFFTBatchedGradRead2:
       return true
+    case .bufferViewGradRead(_, _, let lanes):
+      return lanes <= 1
     default:
       return false
     }

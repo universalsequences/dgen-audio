@@ -7,7 +7,7 @@ import XCTest
 /// DGenLisp-level proof that the soothe-class substrate is expressible from the
 /// DSL: STFT analysis, cumsum-based spectral smoothing, hop-gated tensor history,
 /// hop-hold, IFFT, and overlap-add.
-final class SootheSubstrateLispTests: XCTestCase {
+final class SootheSubstrateLispTests: DGenTestCase {
   private var tempDir: URL!
 
   private let n = 16

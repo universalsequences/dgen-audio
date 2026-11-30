@@ -7,7 +7,7 @@ import XCTest
 /// Uses MetalRuntime.profileKernels (MTLCommandBuffer GPU timestamps) to measure
 /// the matmul kernel in isolation, skipping realize() overhead entirely.
 /// Gate with DGEN_BENCH=1.
-final class MatmulStrategyBench: XCTestCase {
+final class MatmulStrategyBench: DGenTestCase {
 
   override func tearDown() {
     DGenConfig.gemmStrategy = .registerTiled

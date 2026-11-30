@@ -8,7 +8,7 @@ import XCTest
 /// shared by B voices). The inlined sumAxis(mul) read the expanded view with
 /// base strides; debug builds asserted, release builds read wrong addresses
 /// and produced wrong values/gradients.
-final class InlineReduceViewOperandTests: XCTestCase {
+final class InlineReduceViewOperandTests: DGenTestCase {
   let frames = 512
   let freqs: [Float] = [300, 700, 1100]
   let w0: [Float] = [0.3, -0.2, 0.5, 0.7, 0.1, -0.4]

@@ -222,15 +222,26 @@ public struct CompilationPipeline {
     // hop-rate tensor math out of sequential scalar blocks (see
     // peelHopTensorRuns) instead of discovering the classification only
     // after blocks are frozen.
-    let nodeTemporality = try timings.measure("inferTemporality") {
+    var nodeTemporality = try timings.measure("inferTemporality") {
       try TemporalityPass.inferTemporality(graph: graph, sortedNodes: prep.sortedNodes)
     }
-    let sortedNodes =
-      backend == .c
-      ? EventRatePromotionPass.clusterEventNodes(
+    let sortedNodes: [NodeID]
+    if backend == .c {
+      sortedNodes = EventRatePromotionPass.clusterEventNodes(
         sorted: prep.sortedNodes, graph: graph, hopBasedNodes: nodeTemporality.hopBasedNodes,
         feedbackClusters: prep.feedbackClusters)
-      : prep.sortedNodes
+    } else if backend == .metal, graph.lastForwardNodeId != nil {
+      sortedNodes = timings.measure("clusterMetalGrad") {
+        clusterMetalGradientNodes(
+          sorted: prep.sortedNodes,
+          graph: graph,
+          scalarNodeSet: finalScalarSet,
+          frameBasedNodes: nodeTemporality.frameBasedNodes,
+          hopBasedNodes: nodeTemporality.hopBasedNodes)
+      }
+    } else {
+      sortedNodes = prep.sortedNodes
+    }
     // The hop-tensor peel targets Metal's dispatch model (per-frame threads +
     // block-level hop guard). The C renderer's SIMD lowering cannot consume the
     // peeled parallel blocks (undeclared simd temps), so C keeps the pre-peel
@@ -253,6 +264,18 @@ public struct CompilationPipeline {
       graph: graph, sortedNodes: loopNodes, scalarNodeSet: finalScalarSet, context: context,
       hopBasedNodes: peelHopNodes, splitAxisReduces: options.splitAxisReduces && backend == .metal,
       timings: &timings)
+    // Broadcasts rematerialized outside a BPTT reverse loop (block formation)
+    // are new nodes: give each its source's temporality, or tensor memory
+    // planning would treat a per-frame clone as static (one shared cell).
+    if !graph.bpttRematClones.isEmpty {
+      var frame = nodeTemporality.frameBasedNodes
+      var hop = nodeTemporality.hopBasedNodes
+      for (clone, src) in graph.bpttRematClones {
+        if frame.contains(src) { frame.insert(clone) }
+        if let rate = hop[src] { hop[clone] = rate }
+      }
+      nodeTemporality = TemporalityResult(frameBasedNodes: frame, hopBasedNodes: hop)
+    }
     finalBlocks = try gatePlan.split(blocks: finalBlocks, graph: graph)
     if backend == .c {
       finalBlocks = isolateDelayLines(finalBlocks, graph: graph)
@@ -359,7 +382,15 @@ public struct CompilationPipeline {
     }
     if ProcessInfo.processInfo.environment["DGEN_DEBUG_CELLS"] != nil {
       let top = graph.cellAllocationSizes.sorted { $0.value > $1.value }.prefix(12)
-      print("[cells] total slots \(cellAllocations.totalMemorySlots), \(graph.cellAllocationSizes.count) cells, sum \(graph.cellAllocationSizes.values.reduce(0, +)); top: \(top.map { "\($0.key):\($0.value)" })")
+      print("[cells] total slots \(cellAllocations.totalMemorySlots), \(graph.cellAllocationSizes.count) cells, sum \(graph.cellAllocationSizes.values.reduce(0, +))")
+      var owner: [CellID: String] = [:]
+      for (nid, tid) in graph.nodeToTensor {
+        if let t = graph.tensors[tid], let n = graph.nodes[nid] { owner[t.cellId] = "\(n.op)".prefix(40) + " \(t.shape)" }
+      }
+      for (c, sz) in top {
+        let fa = graph.frameAwareCells[c].map { " frameAware(\($0.tensorSize)x\($0.frameCount))" } ?? ""
+        print("[cells]   \(c): \(sz)\(fa) \(owner[c] ?? "?") phys->\(cellAllocations.cellMappings[c] ?? -1)")
+      }
     }
     // Collect precomputed tensor data (e.g. FFT twiddle factors, Hann window) for injection
     cellAllocations.tensorInitData = collectTensorInitData(
@@ -468,7 +499,7 @@ public struct CompilationPipeline {
       feedbackClusters = timings.measure("findFeedbackLoops (sample-gate)") { findFeedbackLoops(graph) }
     }
 
-    let scalarNodeSet = timings.measure("findSequentialNodes") {
+    var scalarNodeSet = timings.measure("findSequentialNodes") {
       options.forceScalar
         ? Set(graph.nodes.keys)
         : findSequentialNodes(graph, feedbackClusters: feedbackClusters, backend: backend)
@@ -476,7 +507,18 @@ public struct CompilationPipeline {
 
     if backend == .metal && options.gemmStrategy != .none {
       timings.measure("gemmPass") {
-        GraphPrepPasses.gemmPass(graph: graph, strategy: options.gemmStrategy)
+        GraphPrepPasses.gemmPass(
+          graph: graph, strategy: options.gemmStrategy,
+          excluding: Set(feedbackClusters.joined()))
+      }
+      // GEMM rewrites reuse node ids (a sumAxis becomes a gemm, a
+      // tensorAccumulate becomes chunk partials). The sequential set was
+      // computed before them; a GEMM left in it is fused into a scalar block
+      // that cannot emit it.
+      scalarNodeSet = scalarNodeSet.filter { id in
+        guard let op = graph.nodes[id]?.op else { return false }
+        if case .chunkPartialsReduceToCell = op { return false }
+        return !op.isSelfDispatchedGemm
       }
     }
 
@@ -546,6 +588,234 @@ public struct CompilationPipeline {
   }
 
   /// Builds executable blocks before temporality-aware rewrites.
+  private static func clusterMetalGradientNodes(
+    sorted: [NodeID],
+    graph: Graph,
+    scalarNodeSet: Set<NodeID>,
+    frameBasedNodes: Set<NodeID>,
+    hopBasedNodes: [NodeID: (Int, NodeID)]
+  ) -> [NodeID] {
+    guard let lastForwardId = graph.lastForwardNodeId else { return sorted }
+    var splitIdx = sorted.count
+    while splitIdx > 0 && sorted[splitIdx - 1] > lastForwardId {
+      splitIdx -= 1
+    }
+    let suffixCount = sorted.count - splitIdx
+    guard suffixCount > 1 else { return sorted }
+
+    let prefix = Array(sorted[0..<splitIdx])
+    let suffix = Array(sorted[splitIdx..<sorted.count])
+    let suffixSet = Set(suffix)
+
+    enum Bucket: Equatable {
+      case staticScalar
+      case frameScalar
+      case frameTensor(Shape)
+      case other
+    }
+
+    func isSideEffecting(_ id: NodeID) -> Bool {
+      guard let node = graph.nodes[id] else { return false }
+      switch node.op {
+      case .historyRead, .historyWrite, .historyReadWrite,
+        .memoryRead, .memoryWrite, .memoryAccumulate, .tensorAccumulate,
+        .seq, .output:
+        return true
+      default:
+        return false
+      }
+    }
+
+    func isPureScalarMathOp(_ op: LazyOp) -> Bool {
+      switch op {
+      case .sum, .constant,
+        .add, .sub, .div, .mul, .neg, .detach,
+        .abs, .sign, .sin, .cos, .tan, .atan, .tanh, .exp, .log, .log10, .sqrt,
+        .atan2, .gt, .gte, .lte, .lt, .eq, .gswitch, .mix, .pow,
+        .floor, .ceil, .round, .mod, .min, .max, .and, .or, .xor:
+        return true
+      default:
+        return false
+      }
+    }
+
+    func classify(_ id: NodeID) -> Bucket {
+      guard let node = graph.nodes[id] else { return .other }
+      if hopBasedNodes[id] != nil { return .other }
+      if isSideEffecting(id) { return .other }
+      if node.op.isSelfDispatchedGemm || node.op.emitsInternalIteration { return .other }
+      if case .conv2d = node.op { return .other }
+      if case .gemmSmall = node.op { return .other }
+      if isReductionOp(node.op) {
+        if case .sum = node.op, frameBasedNodes.contains(id) {
+          return .frameScalar
+        }
+        return .other
+      }
+      if !frameBasedNodes.contains(id) {
+        if case .tensor = node.shape { return .other }
+        return isPureScalarMathOp(node.op) ? .staticScalar : .other
+      }
+      if case .tensor(let shape) = node.shape {
+        return .frameTensor(shape)
+      }
+      return isPureScalarMathOp(node.op) ? .frameScalar : .other
+    }
+
+    var buckets: [NodeID: Bucket] = [:]
+    buckets.reserveCapacity(suffixCount)
+    var posInSuffix: [NodeID: Int] = [:]
+    posInSuffix.reserveCapacity(suffixCount)
+    for (idx, id) in suffix.enumerated() {
+      buckets[id] = classify(id)
+      posInSuffix[id] = idx
+    }
+
+    var historyReads: [CellID: [NodeID]] = [:]
+    for id in suffix {
+      if case .historyRead(let cell)? = graph.nodes[id]?.op {
+        historyReads[cell, default: []].append(id)
+      }
+    }
+    var indegree: [NodeID: Int] = [:]
+    var consumers: [NodeID: [NodeID]] = [:]
+    indegree.reserveCapacity(suffixCount)
+    consumers.reserveCapacity(suffixCount)
+
+    var prevOther: NodeID? = nil
+    for id in suffix {
+      guard let node = graph.nodes[id] else {
+        indegree[id] = 0
+        continue
+      }
+      var deps = Set<NodeID>()
+      for d in node.allDependencies where suffixSet.contains(d) && d != id {
+        deps.insert(d)
+      }
+      if case .historyWrite(let cell) = node.op, let reads = historyReads[cell] {
+        for r in reads where r != id { deps.insert(r) }
+      }
+      if isSideEffecting(id) {
+        if let prev = prevOther { deps.insert(prev) }
+        prevOther = id
+      }
+      indegree[id] = deps.count
+      for d in deps {
+        consumers[d, default: []].append(id)
+      }
+    }
+
+    var readyStatic: [NodeID] = []
+    var readyFrameScalar: [NodeID] = []
+    var readyTensors: [Shape: [NodeID]] = [:]
+    var readyTensorShapes: [Shape] = []
+    var readyOther: [NodeID] = []
+
+    func enqueue(_ id: NodeID) {
+      let p = posInSuffix[id]!
+      func insertSorted(_ arr: inout [NodeID]) {
+        let idx = arr.firstIndex { posInSuffix[$0]! > p } ?? arr.count
+        arr.insert(id, at: idx)
+      }
+      switch buckets[id]! {
+      case .staticScalar: insertSorted(&readyStatic)
+      case .frameScalar: insertSorted(&readyFrameScalar)
+      case .frameTensor(let shape):
+        if readyTensors[shape] == nil {
+          readyTensors[shape] = []
+          readyTensorShapes.append(shape)
+        }
+        insertSorted(&readyTensors[shape]!)
+      case .other: insertSorted(&readyOther)
+      }
+    }
+
+    for id in suffix where indegree[id] == 0 {
+      enqueue(id)
+    }
+
+    var result: [NodeID] = []
+    result.reserveCapacity(sorted.count)
+    result.append(contentsOf: prefix)
+
+    var currentTensorShape: Shape? = nil
+    var tensorBurstCount = 0
+    let maxTensorBurst = 32
+
+    func popNext() -> NodeID? {
+      if !readyStatic.isEmpty {
+        currentTensorShape = nil
+        tensorBurstCount = 0
+        return readyStatic.removeFirst()
+      }
+      if let shape = currentTensorShape, tensorBurstCount < maxTensorBurst,
+         var list = readyTensors[shape], !list.isEmpty {
+        let id = list.removeFirst()
+        readyTensors[shape] = list
+        tensorBurstCount += 1
+        return id
+      }
+      if !readyFrameScalar.isEmpty {
+        currentTensorShape = nil
+        tensorBurstCount = 0
+        return readyFrameScalar.removeFirst()
+      }
+      if !readyOther.isEmpty {
+        let otherPos = posInSuffix[readyOther[0]]!
+        let minTensorPos = readyTensorShapes.compactMap {
+          readyTensors[$0]?.first.map { posInSuffix[$0]! }
+        }.min()
+        if minTensorPos == nil || otherPos < minTensorPos! {
+          currentTensorShape = nil
+          tensorBurstCount = 0
+          return readyOther.removeFirst()
+        }
+      }
+      var bestShape: Shape? = nil
+      var bestPos = Int.max
+      for shape in readyTensorShapes {
+        if let first = readyTensors[shape]?.first {
+          let p = posInSuffix[first]!
+          if p < bestPos {
+            bestPos = p
+            bestShape = shape
+          }
+        }
+      }
+      if let shape = bestShape {
+        currentTensorShape = shape
+        tensorBurstCount = 1
+        return readyTensors[shape]!.removeFirst()
+      }
+      if !readyOther.isEmpty {
+        currentTensorShape = nil
+        tensorBurstCount = 0
+        return readyOther.removeFirst()
+      }
+      return nil
+    }
+
+    while let id = popNext() {
+      result.append(id)
+      if let list = consumers[id] {
+        for c in list {
+          indegree[c]! -= 1
+          if indegree[c] == 0 {
+            enqueue(c)
+          }
+        }
+      }
+    }
+
+    if result.count < sorted.count {
+      let placed = Set(result)
+      for id in suffix where !placed.contains(id) {
+        result.append(id)
+      }
+    }
+    return result
+  }
+
   private static func buildInitialBlocks(
     graph: Graph, sortedNodes: [NodeID], scalarNodeSet: Set<NodeID>, context: IRContext,
     hopBasedNodes: [NodeID: (Int, NodeID)], splitAxisReduces: Bool,

@@ -409,7 +409,8 @@ enum DatasetCodes {
 /// `{"shape": [...], "data": [...]}`, the @file tensor format.
 func writeTensorJSON(_ shape: [Int], _ data: [Float], to url: URL) throws {
   let d: [String: Any] = ["shape": shape, "data": data.map(Double.init)]
-  try JSONSerialization.data(withJSONObject: d).write(to: url)
+  // Atomic: a trainer stopped mid-write (a search's time limit) leaves the old file.
+  try JSONSerialization.data(withJSONObject: d).write(to: url, options: .atomic)
 }
 
 // MARK: - Leaves and optimiser state

@@ -5,7 +5,7 @@ import XCTest
 
 /// Tests for biquad, compressor, and delay DGenLazy wrappers.
 /// Each test runs the C backend as oracle, then compares Metal output against it.
-final class AudioEffectsTests: XCTestCase {
+final class AudioEffectsTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

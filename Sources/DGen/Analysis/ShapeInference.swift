@@ -63,6 +63,9 @@ public func inferShape(op: LazyOp, inputs: [ValueShape], graph: Graph) throws ->
     }
     return .scalar
 
+  case .circuitNewton, .circuitNewtonPort:
+    return inputs.first ?? .scalar
+
   case .historyWrite(_):
     guard let firstInput = inputs.first else {
       throw DGenError.shapeInferenceFailed(op: "historyWrite", reason: "missing input")
@@ -211,8 +214,11 @@ public func inferShape(op: LazyOp, inputs: [ValueShape], graph: Graph) throws ->
   case .overlapAddGradStore(_), .overlapAddGradGather(_, _, _, _):
     return .scalar
 
-  case .bufferViewGradStore(_, _), .bufferViewGradRead(_, _):
+  case .bufferViewGradStore(_, _):
     return .scalar
+
+  case .bufferViewGradRead(_, _, let lanes):
+    return lanes > 1 ? .tensor([lanes]) : .scalar
 
   case .temporalGradStore, .temporalGradScan:
     return .scalar
@@ -272,7 +278,7 @@ public func inferShape(op: LazyOp, inputs: [ValueShape], graph: Graph) throws ->
   case .chunkPartialsReduceToCell:
     return .scalar
 
-  case .neg:
+  case .neg, .detach:
     return inputs.first ?? .scalar
 
   case .expand(let targetShape):
@@ -321,6 +327,9 @@ public func inferShape(op: LazyOp, inputs: [ValueShape], graph: Graph) throws ->
 public func inferShapes(graph: Graph, sortedNodes: [NodeID]) throws {
   for nodeId in sortedNodes {
     if var node = graph.nodes[nodeId] {
+      // A per-lane ring write keeps the [lanes] shape bufferView gave it, so
+      // it gets an element loop; inference alone would call it scalar.
+      if graph.laneRingStride(node) != nil { continue }
       node.shape = try inferShape(
         op: node.op, inputs: node.inputs.compactMap { graph.nodes[$0]?.shape }, graph: graph)
       graph.nodes[nodeId] = node

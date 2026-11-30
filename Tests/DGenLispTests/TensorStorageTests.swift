@@ -6,7 +6,7 @@ import XCTest
 
 /// Zero-filled buffers carry no manifest init data, and whole-number peeks
 /// read memory once instead of interpolating.
-final class TensorStorageTests: XCTestCase {
+final class TensorStorageTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.backend = .c
@@ -95,7 +95,7 @@ final class TensorStorageTests: XCTestCase {
 }
 
 /// Values are unchanged: integral reads equal the interpolating ones.
-final class IntegralPeekValueTests: XCTestCase {
+final class IntegralPeekValueTests: DGenTestCase {
   private func render(_ source: String) throws -> [Float] {
     DGenConfig.backend = .c
     DGenConfig.sampleRate = 48000

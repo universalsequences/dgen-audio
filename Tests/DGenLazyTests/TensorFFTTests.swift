@@ -5,7 +5,7 @@ import XCTest
 
 /// FFT implemented purely with tensor view ops: reshape, transpose, shrink, pad, expand
 /// Proves that Cooley-Tukey FFT decomposes into standard tensor operations.
-final class TensorFFTTests: XCTestCase {
+final class TensorFFTTests: DGenTestCase {
 
   override func setUp() {
     super.setUp()

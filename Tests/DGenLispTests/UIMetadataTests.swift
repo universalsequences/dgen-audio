@@ -2,7 +2,7 @@ import XCTest
 @testable import DGenLisp
 import DGenLazy
 
-final class UIMetadataTests: XCTestCase {
+final class UIMetadataTests: DGenTestCase {
     override func setUp() {
         super.setUp()
         DGenConfig.backend = .c

@@ -149,9 +149,63 @@ extension GraphPrepPasses {
   /// rewrites them as `.gemm` nodes, removing orphaned intermediate nodes.
   /// Handles both forward patterns (broadcast size-1 dims) and backward patterns
   /// (expandAxis from sumAxis backward).
-  static func gemmPass(graph: Graph, strategy: GEMMStrategy = .registerTiled) {
+  /// `excluding`: nodes in feedback clusters (any state, not only history and
+  /// BPTT carries); a GEMM there would need its own dispatch inside a
+  /// frame-sequential loop.
+  static func gemmPass(
+    graph: Graph, strategy: GEMMStrategy = .registerTiled, excluding: Set<NodeID> = []
+  ) {
+    // GEMM kernels need their own parallel dispatch. A matmul fed by history
+    // feedback (an audio-rate RNN: h[t] = f(h[t-1] @ W)) runs inside the
+    // frame-sequential recurrence block, where no tensor loop index exists, so it
+    // must stay on the generic sumAxis(mul) path that emits inline.
+    // A matmul is INSIDE a recurrence when it sits on a path from recurrent
+    // state (history read, BPTT carry read) to a recurrent write (history
+    // write, carry write). Only those stay off GEMM: matmuls that merely tap
+    // the recurrence (an output head, per-frame weight gradients feeding a
+    // tensorAccumulate) keep GEMM, including the cross-frame accumulate-GEMM
+    // fusion that avoids materializing per-frame gradient tensors.
+    let carryCells = graph.tensorGradCarryCells.union(graph.gradCarryCells.values)
+    func isStateRead(_ op: LazyOp) -> Bool {
+      switch op {
+      case .historyRead, .historyReadWrite: return true
+      case .memoryRead(let c): return carryCells.contains(c)
+      default: return false
+      }
+    }
+    func isStateWrite(_ op: LazyOp) -> Bool {
+      switch op {
+      case .historyWrite, .historyReadWrite: return true
+      case .memoryWrite(let c): return carryCells.contains(c)
+      default: return false
+      }
+    }
+    let order = graph.nodes.keys.sorted()
+    var consumersOf: [NodeID: [NodeID]] = [:]
+    for id in order { for input in graph.nodes[id]!.inputs { consumersOf[input, default: []].append(id) } }
+    var downstream = Set<NodeID>()
+    var frontier = order.filter { isStateRead(graph.nodes[$0]!.op) }
+    while let id = frontier.popLast() {
+      guard downstream.insert(id).inserted else { continue }
+      frontier.append(contentsOf: consumersOf[id] ?? [])
+    }
+    var upstream = Set<NodeID>()
+    var stack = order.filter { graph.nodes[$0].map { isStateWrite($0.op) } ?? false }
+    while let id = stack.popLast() {
+      guard upstream.insert(id).inserted, let n = graph.nodes[id] else { continue }
+      stack.append(contentsOf: n.inputs)
+    }
+    func dependsOnHistory(_ id: NodeID) -> Bool { downstream.contains(id) && upstream.contains(id) }
+    // Taps of a recurrence (frame-varying operands derived from recurrent
+    // state) only take the aligned register-tiled/staged GEMM, which the
+    // cross-frame accumulate fusion understands; gemmSmall with these
+    // frame-aware operands produced wrong weight gradients.
+    func tapNeedsGeneric(_ id: NodeID, _ M: Int, _ N: Int, _ K: Int) -> Bool {
+      downstream.contains(id) && !(M % 8 == 0 && N % 8 == 0 && K % 8 == 0)
+    }
     for nodeId in graph.nodes.keys.sorted() {
       guard let node = graph.nodes[nodeId] else { continue }
+      if case .sumAxis = node.op, dependsOnHistory(nodeId) || excluding.contains(nodeId) { continue }
       guard node.inputs.count == 1,
         let mulNode = graph.nodes[node.inputs[0]]
       else { continue }
@@ -247,6 +301,7 @@ extension GraphPrepPasses {
         // Similarly, transA = leftHasTranspose if A's view chain has a net transpose (A stored [K,M]).
         let transA = leftHasTranspose
         let transB = !rightHasTranspose
+        if tapNeedsGeneric(nodeId, M, N, K) { continue }
         graph.nodes[nodeId] = Node(
           id: nodeId,
           op: gemmOp(M: M, N: N, K: K, transA: transA, transB: transB, strategy: strategy),
@@ -272,6 +327,7 @@ extension GraphPrepPasses {
         K: K,
         graph: graph
       ) else { continue }
+      if tapNeedsGeneric(nodeId, M, N, K) { continue }
 
       graph.nodes[nodeId] = Node(
         id: nodeId,
@@ -400,15 +456,27 @@ extension GraphPrepPasses {
   }
 
   /// Remove orphaned nodes that have no consumers besides the excluded node.
+  /// Candidates are removed to a fixed point: the source GEMM is consumed by
+  /// its view chain, so it only becomes an orphan once the views are gone (a
+  /// single source-first pass left a dead per-frame GEMM that was still
+  /// emitted, writing into a reused cell).
   private static func removeOrphans(
-    _ candidates: [NodeID], excludingConsumer: NodeID, graph: Graph
+    _ candidates: [NodeID], excludingConsumer: NodeID?, graph: Graph
   ) {
-    for candidateId in candidates {
-      let hasOtherConsumer = graph.nodes.values.contains {
-        $0.id != excludingConsumer && $0.inputs.contains(candidateId)
+    let candidateSet = Set(candidates)
+    var consumerCount: [NodeID: Int] = [:]
+    for (id, node) in graph.nodes where id != excludingConsumer {
+      for input in node.inputs where candidateSet.contains(input) {
+        consumerCount[input, default: 0] += 1
       }
-      if !hasOtherConsumer {
-        graph.nodes.removeValue(forKey: candidateId)
+    }
+    var ready = candidates.filter { (consumerCount[$0] ?? 0) == 0 }
+    while let id = ready.popLast() {
+      guard let node = graph.nodes.removeValue(forKey: id) else { continue }
+      graph.nodeToTensor.removeValue(forKey: id)
+      for input in node.inputs where candidateSet.contains(input) {
+        consumerCount[input, default: 0] -= 1
+        if consumerCount[input] == 0 { ready.append(input) }
       }
     }
   }
@@ -522,22 +590,29 @@ extension GraphPrepPasses {
         partialOp = .gemmChunkPartials(
           match.M, match.N, match.K, match.transA, match.transB, chunkSize, chunkCount)
       }
-      let partialNodeId = graph.n(
-        partialOp,
-        match.gemmInputs,
-        shape: .tensor([chunkCount, match.M, match.N])
-      )
-
-      graph.nodes[match.nodeId] = Node(
-        id: match.nodeId,
-        op: .chunkPartialsReduceToCell(
+      // Keep node ids in dependency order (block formation's BPTT tail
+      // ordering relies on it): the partials take the accumulate's id, which
+      // is above its GEMM inputs, and the reduce is a new node after them.
+      // Rewriting the accumulate in place as the reduce left it BELOW its
+      // own (new) input, and the reduce ran before the partials existed.
+      let partialNodeId = match.nodeId
+      let orderingDeps = node.temporalDependencies
+      graph.nodes[partialNodeId] = Node(id: partialNodeId, op: partialOp, inputs: match.gemmInputs)
+      graph.nodes[partialNodeId]?.shape = .tensor([chunkCount, match.M, match.N])
+      let reduceNodeId = graph.n(
+        .chunkPartialsReduceToCell(
           match.targetCell, match.M, match.N, chunkCount, match.outputHasTranspose),
-        inputs: [partialNodeId]
-      )
-      graph.nodes[match.nodeId]?.shape = .scalar
+        [partialNodeId], shape: .scalar)
+      graph.nodes[reduceNodeId]?.temporalDependencies = orderingDeps
+      // Whatever depended on the accumulate now depends on the reduce.
+      graph.replaceUses([partialNodeId: reduceNodeId])
+      graph.gradientSideEffects = graph.gradientSideEffects.map { $0 == partialNodeId ? reduceNodeId : $0 }
+      if graph.materializeNodes.remove(partialNodeId) != nil { graph.materializeNodes.insert(reduceNodeId) }
 
+      // The partials read the GEMM's inputs directly; the old source and its
+      // view chain are now dead.
       removeOrphans(
-        [match.sourceNodeId] + match.viewNodeIds, excludingConsumer: match.nodeId, graph: graph)
+        [match.sourceNodeId] + match.viewNodeIds, excludingConsumer: nil, graph: graph)
     }
   }
 }

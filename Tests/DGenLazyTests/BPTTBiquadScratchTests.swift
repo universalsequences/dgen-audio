@@ -5,7 +5,7 @@ import DGen
 @testable import DGenLazy
 
 /// Scratch: dump kernels for the trainable-biquad gradient corruption repro.
-final class BPTTBiquadScratchTests: XCTestCase {
+final class BPTTBiquadScratchTests: DGenTestCase {
   /// FD vs autograd under LINEAR loss (FD-stable) with trainable biquad cutoff.
   /// Both outGain and cutoff must match even though spectral loss places the
   /// upstream gradient in kernels between the forward filter and its adjoint.

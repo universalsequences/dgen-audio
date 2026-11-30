@@ -9,7 +9,7 @@ import XCTest
 /// The latent-encoder path (docs/LATENT_ENCODER_SPEC.md phase 1): `row-data` / `latent-out` /
 /// `windows1d` forms, host features, and `train-dataset --stage encode` end to end on a tiny
 /// synthetic instrument whose codes are recoverable from its audio.
-final class EncoderTrainerTests: XCTestCase {
+final class EncoderTrainerTests: DGenTestCase {
   private var tempDir: URL!
   private let sr = 8000
 

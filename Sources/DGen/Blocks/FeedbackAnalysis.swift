@@ -848,22 +848,29 @@ private func topologicalSortWithinGroup(nodes: [NodeID], g: Graph) -> [NodeID] {
       dependencies[nodeId] = deps
     }
 
-    // Calculate in-degrees (only counting deps within the subset)
+    // Calculate in-degrees and consumer adjacency list in O(N + E)
+    var consumers: [NodeID: [NodeID]] = [:]
+    consumers.reserveCapacity(subsetNodes.count)
     for nodeId in subsetNodes {
-      indegree[nodeId] = dependencies[nodeId]?.count ?? 0
+      let deps = dependencies[nodeId] ?? []
+      indegree[nodeId] = deps.count
+      for dep in deps {
+        consumers[dep, default: []].append(nodeId)
+      }
     }
 
     // Kahn's algorithm
     var queue = indegree.filter { $0.value == 0 }.map { $0.key }.sorted()
     var result: [NodeID] = []
+    result.reserveCapacity(subsetNodes.count)
 
     while let nodeId = queue.first {
       queue.removeFirst()
       result.append(nodeId)
 
       // Update consumers within subset
-      for otherNodeId in subsetNodes {
-        if dependencies[otherNodeId]?.contains(nodeId) == true {
+      if let nextNodes = consumers[nodeId] {
+        for otherNodeId in nextNodes {
           indegree[otherNodeId]! -= 1
           if indegree[otherNodeId] == 0 {
             let insertIndex = queue.firstIndex { $0 > otherNodeId } ?? queue.count

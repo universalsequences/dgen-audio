@@ -226,7 +226,9 @@ func remapVectorMemorySlots(
         cellId: cellId, firstUse: first, lastUse: last, size: size, vectorWidth: vw,
         canReceiveReuse: canReceiveReuse))
     }
-    intervals.sort { $0.firstUse < $1.firstUse }
+    // Total order: ties on firstUse must not depend on sort stability, or the
+    // same graph gets a different memory layout (and kernel source) per compile.
+    intervals.sort { ($0.firstUse, $0.cellId) < ($1.firstUse, $1.cellId) }
   }
 
   // Second pass: create remapping.

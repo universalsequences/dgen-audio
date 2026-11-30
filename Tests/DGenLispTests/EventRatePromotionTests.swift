@@ -8,7 +8,7 @@ import XCTest
 /// Plain `latch` regions are scheduled at event rate by EventRatePromotionPass.
 /// Every test renders the same program with the pass enabled and disabled and
 /// requires the same audio, across irregular process() partitions.
-final class EventRatePromotionTests: XCTestCase {
+final class EventRatePromotionTests: DGenTestCase {
   private var savedConfig: (Backend, Float, Int)!
 
   override func setUpWithError() throws {

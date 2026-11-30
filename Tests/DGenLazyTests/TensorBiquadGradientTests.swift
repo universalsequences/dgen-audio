@@ -7,7 +7,7 @@ import XCTest
 /// Gradient (BPTT) tests for the tensor-shaped biquad, validated against the
 /// scalar `Signal.biquad` backward path as ground truth.
 /// See docs/TENSOR_BIQUAD_GRADIENT_SPEC.md.
-final class TensorBiquadGradientTests: XCTestCase {
+final class TensorBiquadGradientTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.backend = .metal

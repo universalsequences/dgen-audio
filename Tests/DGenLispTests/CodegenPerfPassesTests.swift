@@ -10,7 +10,7 @@ import XCTest
 /// scalar block coalescing. Each pass is checked for exactness against its
 /// own disabled variant (`DGEN_NO_*` toggles) on the same program, plus one
 /// structural assertion about the emitted C.
-final class CodegenPerfPassesTests: XCTestCase {
+final class CodegenPerfPassesTests: DGenTestCase {
   private var tempDir: URL!
   private let toggles = ["DGEN_NO_DCE", "DGEN_NO_STATIC_HOIST", "DGEN_NO_COALESCE"]
   private var savedConfig: (backend: Backend, sampleRate: Float, maxFrameCount: Int)!

@@ -2,7 +2,7 @@ import XCTest
 
 @testable import DGenLazy
 
-final class SpectralHopGradientTests: XCTestCase {
+final class SpectralHopGradientTests: DGenTestCase {
   private let frameCount = 256
   private let windowSize = 64
   private let sampleRate: Float = 2000.0

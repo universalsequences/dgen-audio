@@ -5,7 +5,7 @@ import XCTest
 
 /// Gradient of a parameter that reaches a matmul through a DERIVED right operand:
 /// u = X @ (W0 + N @ C) + (b0 + n @ C). (E6 latent-path --readout-null: dL/dC was wrong.)
-final class MatmulDerivedOperandGradientTests: XCTestCase {
+final class MatmulDerivedOperandGradientTests: DGenTestCase {
   override func tearDown() { DGenConfig.maxFrameCount = DGenConfig.defaultFrameCount; super.tearDown() }
 
   private func lossAndGrad(_ c: [Float], variant: Int) throws -> (Float, [Float]) {

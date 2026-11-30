@@ -9,7 +9,7 @@ import XCTest
 /// the shared input and returns a tensor. The scalar input used to stay a
 /// scalar-shaped view, and the filter's per-element input history then trapped
 /// the compiler (Emit+State historyWrite force-unwrapping `nodeToTensor`).
-final class TensorBiquadScalarInputLispTests: XCTestCase {
+final class TensorBiquadScalarInputLispTests: DGenTestCase {
   private var tempDir: URL!
   private let totalFrames = 512
 

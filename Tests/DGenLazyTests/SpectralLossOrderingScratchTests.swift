@@ -5,7 +5,7 @@ import XCTest
 
 /// Pure-audio check: does the GPU spectral loss rank two candidate renders
 /// against the target the same way as an offline log-magnitude replica?
-final class SpectralLossOrderingScratchTests: XCTestCase {
+final class SpectralLossOrderingScratchTests: DGenTestCase {
   override func setUp() {
     super.setUp()
     DGenConfig.maxFrameCount = 32768
