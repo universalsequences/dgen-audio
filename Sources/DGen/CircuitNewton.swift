@@ -347,7 +347,8 @@ public func emitCircuitNewtonCode(
   }
 
   // Assemble residual, rhs, and sparse scalar Jacobian J[row][col] = -I - K * dfu.
-  lines.append("    bool _conv = true;")
+  // int, not bool: the C backend has no <stdbool.h>.
+  lines.append("    int _conv = 1;")
   var jVar: [[String?]] = Array(repeating: Array(repeating: nil, count: P), count: P)
   for row in 0..<P {
     var resExpr = "_p\(row) - \(uVar(row))"
@@ -359,7 +360,7 @@ public func emitCircuitNewtonCode(
     lines.append("    const float _res_\(row) = \(resExpr);")
     lines.append("    float _rhs_\(row) = -_res_\(row);")
     lines.append(
-      "    if (\(fnAbs)(_res_\(row)) > 1e-5f * (1.0f + \(fnAbs)(_p\(row)) + \(fnAbs)(\(uVar(row))))) _conv = false;"
+      "    if (\(fnAbs)(_res_\(row)) > 1e-5f * (1.0f + \(fnAbs)(_p\(row)) + \(fnAbs)(\(uVar(row))))) _conv = 0;"
     )
 
     for col in 0..<P {
@@ -464,7 +465,7 @@ public func emitCircuitNewtonCode(
       lines.append("      \(u) = _nxt;")
     }
     lines.append(
-      "      if (\(fnAbs)(\(u) - _uOld) > 1e-6f * (1.0f + \(fnAbs)(\(u)))) _conv = false;"
+      "      if (\(fnAbs)(\(u) - _uOld) > 1e-6f * (1.0f + \(fnAbs)(\(u)))) _conv = 0;"
     )
     lines.append("    }")
   }

@@ -53,7 +53,10 @@ extension LispEvaluator {
     // The current numeric value, for forms that need numbers at evaluation
     // time (a circuit's DC operating point).
     learnedNumbers[name] = number
-    learnedScalars[memoKey] = .tensor(value)
-    return .tensor(value)
+    // Compiling (no trainer), the value is a constant number: forms that want a
+    // scalar, such as a circuit's component values, take it as is.
+    let result: EvalResult = dataset == nil ? .float(Float(number)) : .tensor(value)
+    learnedScalars[memoKey] = result
+    return result
   }
 }

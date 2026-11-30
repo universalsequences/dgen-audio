@@ -15,6 +15,16 @@ python3 search.py TARGET_DIR OUT_DIR --candidates chains.json --fit-steps 3000
 `TARGET_DIR` holds `dry.wav`, `wet.wav` and `cond.wav` (the knob setting per
 sample, read as `(in 2)`; all ones for a device without a knob).
 
+A recording made through an audio interface, or a neural model trained on
+one, carries a few samples of latency no circuit produces; the fit would bend
+its filters to fake it, matching one level and missing the others (a pedal
+model: held-out ESR 0.11 at the loudest level, 0.05 with the wet signal
+shifted 3 samples). Remove it first:
+
+```sh
+python3 latency.py TARGET_DIR      # estimates it, rewrites wet.wav (keeps wet_raw.wav)
+```
+
 How a candidate is fitted:
 
 - Every learnable value trains in log space. Each stage fixes one impedance
@@ -42,11 +52,18 @@ How a candidate is fitted:
   --population`, `--screen-batch` lanes each, 8 by default), which costs a
   fraction per start of separate runs.
 - The best start of each of the top `--keep` candidates is then fitted fully.
+- Screening uses the fit's snippet length (`--screen-frames` to shorten it).
+  Half-length snippets ranked starts that track the target for 170 ms and then
+  drift: the same values scored ESR 0.33 on short snippets and 1.14 on long ones.
 
 Stages are of two kinds: netlist stages (parts of a `(circuit ...)`) and DSP
 stages (dgenlisp code: the dynamics stages `comp_ff`, `comp_fb`, `opto`,
 `opto2`). A chain may mix them; each run of netlist stages becomes one
-circuit.
+circuit. A stage named `par(A+B|C)` puts two netlist chains side by side,
+both fed from the same node and summed by an inverting op-amp (each branch
+through its own learnable resistor); a branch may be empty, a straight wire
+(`par(opamp_noninv+diode_clip_sym|)`: a clipped path blended with the dry
+one).
 
 Lessons that shaped this, from fitting known reference circuits: component
 values heard only as products (an RC time constant, the impedance level of

@@ -41,13 +41,19 @@ class Stage:
     kind: str = "netlist"
 
     def render(self, prefix: str, inp: str, out: str, learn: bool = True,
-               overrides: dict[str, float] | None = None) -> tuple[list[str], list[str]]:
-        """Netlist lines and supply lines for this stage; learnable names are prefix.param."""
+               overrides: dict[str, float] | None = None,
+               placeholders: str | None = None) -> tuple[list[str], list[str]]:
+        """Netlist lines and supply lines for this stage; learnable names are
+        prefix.param. With `placeholders`, each parameter becomes the template
+        field {<placeholders>_<param>} instead of a value (for a composite
+        stage that embeds this one)."""
         overrides = overrides or {}
         values = {}
         for p in self.params:
             v = overrides.get(p.name, p.value)
-            if learn and p.learn and p.linear:
+            if placeholders is not None:
+                values[p.name] = "{" + f"{placeholders}_{p.name}" + "}"
+            elif learn and p.learn and p.linear:
                 values[p.name] = f'(learn "{prefix}.{p.name}" {v:.6f})'
             elif learn and p.learn and p.unit:
                 values[p.name] = f'(/ 1 (+ 1 (exp (- 0 (learn "{prefix}.{p.name}" {math.log(v / (1 - v)):.6f})))))'
@@ -62,7 +68,37 @@ class Stage:
         return lines, supplies
 
 
-LIBRARY: dict[str, Stage] = {}
+class _Library(dict):
+    """Stages by name. A name `par(A+B|C)` is built on first use: the netlist
+    chains A+B and C both fed from the input, summed by an inverting op-amp
+    (see `parallel`). A branch may be empty (a straight wire)."""
+
+    def __missing__(self, name: str) -> Stage:
+        if not (name.startswith("par(") and name.endswith(")")):
+            raise KeyError(name)
+        branches = _split_top(name[4:-1], "|", keep_empty=True)
+        if len(branches) != 2:
+            raise KeyError(name)
+        st = parallel(*(_split_top(b, "+") for b in branches))
+        self[name] = st  # also under a non-canonical spelling of the name
+        return st
+
+
+def _split_top(s: str, sep: str, keep_empty: bool = False) -> list[str]:
+    """s split at the separators outside parentheses."""
+    out, depth, cur = [], 0, ""
+    for ch in s:
+        depth += ch == "("
+        depth -= ch == ")"
+        if ch == sep and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return [x for x in out + [cur] if x or keep_empty]
+
+
+LIBRARY: dict[str, Stage] = _Library()
 
 
 def stage(**kw) -> Stage:
@@ -168,13 +204,15 @@ stage(name="fuzz2", tags={"transistor", "gain", "clipper"}, supply=9.0,
 stage(name="diode_clip_sym", tags={"clipper"},
       doc="Shunt clipper: coupling capacitor and fixed series resistor into "
           "antiparallel diodes to ground. The diodes charge the coupling capacitor "
-          "unevenly when they clip, shifting the bias with level (blocking).",
+          "unevenly when they clip, shifting the bias with level (blocking). Cs "
+          "across the diodes rolls off the clipped edges.",
       parts=["(capacitor {p}Cc {i} {p}c {Cc})",
              "(resistor {p}R {p}c {o} {R})",
              "(diode {p}Dp {o} gnd :is {Is} :nvt {nVt})",
-             "(diode {p}Dn gnd {o} :is {Is} :nvt {nVt})"],
+             "(diode {p}Dn gnd {o} :is {Is} :nvt {nVt})",
+             "(capacitor {p}Cs {o} gnd {Cs})"],
       params=[Param("Cc", 1e-6), Param("R", 1e3, learn=False), Param("Is", 2.52e-9),
-              Param("nVt", 0.045)])
+              Param("nVt", 0.045), Param("Cs", 1e-9)])
 
 stage(name="diode_clip_asym", tags={"clipper"},
       doc="Shunt clipper with independent diodes for each polarity (asymmetric), "
@@ -182,9 +220,11 @@ stage(name="diode_clip_asym", tags={"clipper"},
       parts=["(capacitor {p}Cc {i} {p}c {Cc})",
              "(resistor {p}R {p}c {o} {R})",
              "(diode {p}Dp {o} gnd :is {IsP} :nvt {nVtP})",
-             "(diode {p}Dn gnd {o} :is {IsN} :nvt {nVtN})"],
+             "(diode {p}Dn gnd {o} :is {IsN} :nvt {nVtN})",
+             "(capacitor {p}Cs {o} gnd {Cs})"],
       params=[Param("Cc", 1e-6), Param("R", 1e3, learn=False), Param("IsP", 2.52e-9), Param("nVtP", 0.045),
-              Param("IsN", 2.52e-9), Param("nVtN", 0.09)])
+              Param("IsN", 2.52e-9), Param("nVtN", 0.09),
+              Param("Cs", 1e-9)])
 
 stage(name="opamp_fb_diodes", tags={"opamp", "clipper", "gain"},
       doc="Non-inverting op-amp with antiparallel diodes across the feedback "
@@ -201,6 +241,99 @@ stage(name="opamp_fb_diodes", tags={"opamp", "clipper", "gain"},
       params=[Param("Cin", 1e-6), Param("Rb", 510e3, learn=False), Param("Rf", 500e3),
               Param("Cf", 51e-12), Param("R1", 4.7e3, learn=False), Param("C1", 47e-9),
               Param("Is", 2.52e-9), Param("nVt", 0.045), Param("SR", 0.5e6), Param("GBW", 1e6)])
+
+stage(name="opamp_fb_diodes_asym", tags={"opamp", "clipper", "gain"},
+      doc="Non-inverting op-amp with feedback diodes of different strength per "
+          "polarity (e.g. one diode against two in series): asymmetric soft "
+          "clipping inside the loop. R1 is the impedance reference.",
+      parts=["(capacitor {p}Cin {i} {p}pp {Cin})",
+             "(resistor {p}Rb {p}pp gnd {Rb})",
+             "(opamp {p}U {p}pp {p}m {o} :sr {SR} :gbw {GBW} :vmax 4.5)",
+             "(resistor {p}Rf {p}m {o} {Rf})",
+             "(capacitor {p}Cf {p}m {o} {Cf} :method euler)",
+             "(diode {p}Dp {o} {p}m :is {IsP} :nvt {nVtP})",
+             "(diode {p}Dn {p}m {o} :is {IsN} :nvt {nVtN})",
+             "(resistor {p}R1 {p}m {p}n {R1})",
+             "(capacitor {p}C1 {p}n gnd {C1})"],
+      params=[Param("Cin", 1e-6), Param("Rb", 510e3, learn=False), Param("Rf", 500e3),
+              Param("Cf", 51e-12), Param("R1", 4.7e3, learn=False), Param("C1", 47e-9),
+              Param("IsP", 2.52e-9), Param("nVtP", 0.045), Param("IsN", 2.52e-9), Param("nVtN", 0.09),
+              Param("SR", 0.5e6), Param("GBW", 1e6)])
+
+# --- tone networks ------------------------------------------------------------
+
+stage(name="tone_active", tags={"linear", "filter", "opamp"},
+      doc="Active treble tone control: a fixed RC low-pass into the op-amp's "
+          "non-inverting input (biased by Rg), whose pot splits one shunt RC "
+          "between the non-inverting side (cutting treble) and the feedback side "
+          "(boosting it). Pot halves Ra, Rb learn as independent resistors. R1 "
+          "is the impedance reference.",
+      parts=["(resistor {p}R1 {i} {p}pp {R1})",
+             "(capacitor {p}C1 {p}pp gnd {C1})",
+             "(resistor {p}Rg {p}pp gnd {Rg})",
+             "(opamp {p}U {p}pp {p}m {o} :sr 13e6 :gbw 3e6 :vmax 4.5)",
+             "(resistor {p}Ra {p}pp {p}w {Ra})",
+             "(resistor {p}Rb {p}w {p}m {Rb})",
+             "(resistor {p}Rs {p}w {p}x {Rs})",
+             "(capacitor {p}Cs {p}x gnd {Cs})",
+             "(resistor {p}Rf {o} {p}m {Rf})"],
+      params=[Param("R1", 1e3, learn=False), Param("C1", 220e-9), Param("Rg", 10e3),
+              Param("Ra", 10e3), Param("Rb", 10e3), Param("Rs", 220), Param("Cs", 220e-9),
+              Param("Rf", 1e3)])
+
+stage(name="tone_blend", tags={"linear", "filter"},
+      doc="Passive tone blend: a low-pass branch (Rl, Cl) and a high-pass branch "
+          "(Ch, series Rs, Rh to ground) mixed by a pot (halves Ra, Rb) into the "
+          "next stage's input resistance RL, which is the impedance reference. "
+          "Gives a mid scoop at the centre.",
+      parts=["(resistor {p}Rl {i} {p}l {Rl})",
+             "(capacitor {p}Cl {p}l gnd {Cl})",
+             "(capacitor {p}Ch {i} {p}c {Ch})",
+             "(resistor {p}Rs {p}c {p}h {Rs})",
+             "(resistor {p}Rh {p}h gnd {Rh})",
+             "(resistor {p}Ra {p}l {o} {Ra})",
+             "(resistor {p}Rb {p}h {o} {Rb})",
+             "(resistor {p}RL {o} gnd {RL})"],
+      params=[Param("Rl", 6.8e3), Param("Cl", 100e-9), Param("Ch", 22e-9), Param("Rs", 2.2e3),
+              Param("Rh", 6.8e3),
+              Param("Ra", 10e3), Param("Rb", 10e3), Param("RL", 100e3, learn=False)])
+
+# --- parallel paths -----------------------------------------------------------
+
+def parallel(a: list[str], b: list[str]) -> Stage:
+    """Two netlist chains fed from the same input and summed by an inverting
+    op-amp: each branch output reaches the virtual-ground node through its own
+    resistor (Ra, Rb: the branch weights), Rf (with Cf across it) is the
+    impedance reference. A
+    clean path blended with a clipped one, or a dry path beside a filter. The
+    sum is inverted; the polarity probe of the search absorbs that."""
+    name = f"par({'+'.join(a)}|{'+'.join(b)})"
+    parts: list[str] = []
+    params: list[Param] = []
+    ends = []
+    for tag, chain in (("a", a), ("b", b)):
+        nodes = ["{i}"] + [f"{{p}}{tag}n{k}" for k in range(1, len(chain))] + [f"{{p}}{tag}y"]
+        if not chain:
+            nodes = ["{i}"]
+        for k, sname in enumerate(chain):
+            st = LIBRARY[sname]
+            if st.kind != "netlist":
+                raise ValueError(f"{name}: {sname} is not a netlist stage")
+            sub = f"{tag}{k}"
+            lines, supplies = st.render("{p}" + sub, nodes[k], nodes[k + 1], placeholders=sub)
+            parts += supplies + lines
+            params += [Param(f"{sub}_{prm.name}", prm.value, prm.learn, prm.unit, prm.linear)
+                       for prm in st.params]
+        ends.append(nodes[-1])
+    parts += [f"(resistor {{p}}Ra {ends[0]} {{p}}m {{Ra}})",
+              f"(resistor {{p}}Rb {ends[1]} {{p}}m {{Rb}})",
+              "(opamp {p}U gnd {p}m {o} :sr 13e6 :gbw 3e6 :vmax 4.5)",
+              "(resistor {p}Rf {o} {p}m {Rf})",
+              "(capacitor {p}Cf {o} {p}m {Cf})"]
+    params += [Param("Ra", 10e3), Param("Rb", 10e3), Param("Rf", 10e3, learn=False), Param("Cf", 100e-12)]
+    return stage(name=name, tags={"parallel"}, parts=parts, params=params,
+                 doc=f"Parallel paths {a} and {b} summed by an inverting op-amp.")
+
 
 # --- dynamics (behavioral dgenlisp stages) ------------------------------------
 # Time constants are in seconds; a one-pole smoother with time constant tau has

@@ -109,13 +109,18 @@ def train(run_dir: str, steps: int, frames: int, warm: int, lr: float, eval_ever
             "error": log.strip().splitlines()[-1][:300] if failed else None}
 
 
+def quiet_mask(cond):
+    """The samples at the quietest knob level."""
+    return cond <= cond.min() + 1e-6 * max(1.0, abs(float(cond.min())))
+
+
 def quiet_slice(target: str, out: str) -> str | None:
     """The recording at its quietest knob level (where a circuit is nearly linear),
     written to out; None when the knob takes a single value."""
     import numpy as np
     import soundfile as sf
     cond, rate = sf.read(os.path.join(target, "cond.wav"), dtype="float32")
-    keep = cond <= cond.min() + 1e-6 * max(1.0, abs(float(cond.min())))
+    keep = quiet_mask(cond)
     if keep.all() or keep.sum() < 10 * rate:
         return None
     os.makedirs(out, exist_ok=True)
@@ -211,6 +216,9 @@ def main():
                     help="input scales tried: 5 (1/64..64) or 3 (1/8, 1, 8)")
     ap.add_argument("--frames", type=int, default=16384)
     ap.add_argument("--warm", type=int, default=8192)
+    ap.add_argument("--screen-frames", type=int, default=0,
+                    help="snippet length while screening (default: --frames; shorter is faster but "
+                         "cannot see slow drift)")
     ap.add_argument("--batch", type=int, default=BATCH, help="lanes per step of the full fits")
     ap.add_argument("--screen-batch", type=int, default=SCREEN_BATCH, help="lanes per start while screening")
     ap.add_argument("--eval-batches", type=int, default=16, help="held-out batches per screening validation")
@@ -221,7 +229,12 @@ def main():
     gains = GAINS if a.gains == 5 else [1 / 8, 1.0, 8.0]
     budgets = [int(b) for b in a.budgets.split(",")]
     os.makedirs(a.out, exist_ok=True)
-    sf, sw = a.frames // 2, a.warm // 2  # screening snippets
+    # Screening snippets: as long as the fit's by default. Halved, they
+    # ranked starts that track the target for 170 ms and then drift (a slow
+    # bias shift or growing mode): a pedal reference scored 0.33 on 8192-frame
+    # snippets and 1.14 on 16384 with the same values.
+    sf = a.screen_frames or a.frames
+    sw = sf * a.warm // a.frames
     quiet = quiet_slice(a.target, os.path.join(a.out, "_quiet")) if a.quiet_steps else None
     q = "q_" if quiet else ""
 
@@ -295,7 +308,8 @@ def main():
                     key=lambda r: (-r["rounds"], r["screen_best"]))
     for r in ranked[: a.keep]:
         s = r["start"]
-        # A single-start run from the start's values, its sign in the patch.
+        # A single-start run from the start's values, its sign in the patch
+        # (train-effect reads polarity.json only for a population).
         s["dir"] = os.path.join(a.out, s["key"], "fit")
         setup(s["dir"], a.target, stages.patch(r["chain"], sign=s["sign"]))
         write_weights(s["dir"], [s])
@@ -312,10 +326,11 @@ def main():
     for r in sorted(results, key=order):
         s = r["start"]
         fit = r.get("fit", {}).get("best")
+        chain = " → ".join(r["chain"]).replace("|", "∥")  # a par() name must not split the table
         if not math.isfinite(r["screen_best"]):
-            lines.append(f"| {' → '.join(r['chain'])} | failed | | | {r['learnables']} | | | |")
+            lines.append(f"| {chain} | failed | | | {r['learnables']} | | | |")
             continue
-        lines.append(f"| {' → '.join(r['chain'])} | {r['rounds']}/{len(budgets)} | {r['screen_best']:.4f} | "
+        lines.append(f"| {chain} | {r['rounds']}/{len(budgets)} | {r['screen_best']:.4f} | "
                      f"{'' if fit is None else f'{fit:.4f}'} | {r['learnables']} | {s['gin']:g} | "
                      f"{'library' if s['start'] == 0 else 'random ' + str(s['start'])} | {s['sign']:+.0f} |")
     open(os.path.join(a.out, "results.md"), "w").write("\n".join(lines) + "\n")
