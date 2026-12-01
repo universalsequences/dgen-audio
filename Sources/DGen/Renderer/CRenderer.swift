@@ -1770,8 +1770,8 @@ public class CRenderer: Renderer {
 
     case .acceleratedFFTCall(let log2N, let reCell, let imCell, let inverse):
       let operation = inverse ? "fft_inverse_fn" : "fft_forward_fn"
-      // Lazy-init a per-log2N FFTSetup using a static — persists across frames,
-      // single-threaded audio callback means no locking needed.
+      // Lazy-init a per-log2N FFTSetup using an atomic static so concurrent
+      // per-voice worker threads sharing one dylib image never data-race.
       // FFT_CALL_USES: re=\(reCell), im=\(imCell) — keeps cell refs visible to
       // textual search tools without affecting generated semantics.
       return """
@@ -1782,12 +1782,16 @@ public class CRenderer: Renderer {
               host->struct_size >= sizeof(DGenHostServicesV1) &&
               host->fft_setup_create_fn != NULL &&
               host->\(operation) != NULL) {
-            if (_dgen_fft_setup_\(log2N) == NULL) {
-              _dgen_fft_setup_\(log2N) = host->fft_setup_create_fn(\(log2N)u);
+            DGenFFTSetupV1 _fft_setup = __atomic_load_n(&_dgen_fft_setup_\(log2N), __ATOMIC_ACQUIRE);
+            if (_fft_setup == NULL) {
+              _fft_setup = host->fft_setup_create_fn(\(log2N)u);
+              if (_fft_setup != NULL) {
+                __atomic_store_n(&_dgen_fft_setup_\(log2N), _fft_setup, __ATOMIC_RELEASE);
+              }
             }
-            if (_dgen_fft_setup_\(log2N) != NULL) {
+            if (_fft_setup != NULL) {
               host->\(operation)(
-                _dgen_fft_setup_\(log2N),
+                _fft_setup,
                 &memory[\(reCell)],
                 &memory[\(imCell)],
                 \(log2N)u);

@@ -51,8 +51,8 @@ if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "metric-score"
     }
     exit(0)
 }
-// Per-sample kick analysis (DGenAnalysis); owns its own arguments.
-if CommandLine.arguments.count > 1 && ["analyze-kicks", "analyze-drums"].contains(CommandLine.arguments[1]) {
+// Per-sample kick/drum analysis (DGenAnalysis); owns its own arguments.
+if CommandLine.arguments.count > 1 && ["analyze", "analyze-kicks", "analyze-drums"].contains(CommandLine.arguments[1]) {
     AnalyzeKicksCommand.run(arguments: Array(CommandLine.arguments.dropFirst(2)))
 }
 // Slot correspondence: analysis -> voice rows (KickRowsCommand.swift).
@@ -284,7 +284,8 @@ func main() throws {
     let manifest = generateManifest(
         compilerResult: compilerResult,
         evaluator: evaluator,
-        options: options
+        options: options,
+        graph: graph
     )
 
     // Write manifest to file and print to stdout

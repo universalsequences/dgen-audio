@@ -171,6 +171,7 @@ public struct KickAnalysis: Codable {
 public struct KickDebug: Codable {
     public var ifTrack: IFTrack?
     public var slot0Envelope: IFTrack?   // t, |baseband|, unused
+    public init() {}
 }
 
 public enum KickAnalyzer {

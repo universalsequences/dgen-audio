@@ -25,7 +25,12 @@ extension LazyGraph {
         var freqCells: Set<CellID> = []
         var syncNodes: [NodeID] = []
         for (id, node) in graph.nodes {
-            guard case .phasor = node.op else { continue }
+            switch node.op {
+            case .phasor, .deterministicPhasor:
+                break
+            default:
+                continue
+            }
             if node.inputs.count >= 1 {
                 freqCells.formUnion(paramCellAncestors(of: node.inputs[0]))
             }
