@@ -60,11 +60,14 @@ struct ManifestParam: Codable {
     /// Authored attributes the compiler does not consume, carried through as
     /// inert UI hints instead of being dropped.
     let attrs: [String: String]?
+    /// Structural DSP signal roles inferred from the realized graph
+    /// (e.g. `"pitch"` for params feeding a phasor frequency input).
+    let signalRoles: [String]?
 
     enum CodingKeys: String, CodingKey {
         case name, displayName, cellId, cellSpan
         case defaultValue = "default"
-        case min, max, unit, hidden, group, env, role, options, attrs
+        case min, max, unit, hidden, group, env, role, options, attrs, signalRoles
     }
 }
 
@@ -289,23 +292,29 @@ struct ManifestTensor: Codable {
 func generateManifest(
     compilerResult: CompilerResult,
     evaluator: LispEvaluator,
-    options: CompilerOptions
+    options: CompilerOptions,
+    graph: LazyGraph? = nil
 ) -> PatchManifest {
     let compilation = compilerResult.compilationResult
     let cellMappings = compilation.cellAllocations.cellMappings
     let cellVectorWidths = compilation.cellAllocations.cellVectorWidths
     let cellAllocationSizes = compilation.graph.cellAllocationSizes
+    let frequencyParamCells = graph?.analyzePhasorFrequencies().frequencyParamCells ?? []
 
     // Map param cell IDs to physical cell IDs
     let manifestParams = evaluator.params.map { param -> ManifestParam in
         let physicalCellId: Int
         let cellSpan: Int
+        var inferredRoles: [String] = []
         if let logicalId = param.cellId {
             physicalCellId = cellMappings[logicalId] ?? logicalId
             cellSpan = max(
                 cellVectorWidths[logicalId] ?? 1,
                 cellAllocationSizes[logicalId] ?? 1
             )
+            if frequencyParamCells.contains(logicalId) {
+                inferredRoles.append("pitch")
+            }
         } else {
             physicalCellId = -1
             cellSpan = 1
@@ -324,7 +333,8 @@ func generateManifest(
             env: param.env,
             role: param.role?.rawValue,
             options: param.options.map(ManifestParamOptions.init),
-            attrs: param.extraAttributes.isEmpty ? nil : param.extraAttributes
+            attrs: param.extraAttributes.isEmpty ? nil : param.extraAttributes,
+            signalRoles: inferredRoles.isEmpty ? nil : inferredRoles
         )
     }
 

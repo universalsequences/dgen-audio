@@ -10,10 +10,17 @@
 import DGenAnalysis
 import Foundation
 
+struct SingleSampleAnalysis: Codable {
+    var version: Int = 1
+    var noiseEdges: [Double]
+    var sample: KickAnalysis
+}
+
 enum AnalyzeKicksCommand {
     static func usage() -> String {
         """
-        Usage: dgenlisp analyze-kicks|analyze-drums --dataset DIR -o analysis.json [options]
+        Usage: dgenlisp analyze|analyze-kicks|analyze-drums --dataset DIR -o analysis.json [options]
+               dgenlisp analyze --target FILE.wav [-o analysis.json] [options]
           --kind kick|snare   option preset (default kick); later options override it
           --noise-bands N     noise bands (default 16)
           --noise-lo HZ       lowest band edge (default 40)
@@ -49,6 +56,7 @@ enum AnalyzeKicksCommand {
             }
         }
         var dataset: String? = nil
+        var target: String? = nil
         var output: String? = nil
         var resynth: String? = nil
         var debugDir: String? = nil
@@ -72,6 +80,7 @@ enum AnalyzeKicksCommand {
             switch arguments[i] {
             case "--kind": _ = value()
             case "--dataset": dataset = value()
+            case "--target": target = value()
             case "-o", "--output": output = value()
             case "--noise-bands": opts.noiseBandCount = Int(number(value()))
             case "--noise-lo": opts.noiseLoHz = number(value())
@@ -116,6 +125,39 @@ enum AnalyzeKicksCommand {
             i += 1
         }
         if opts.v3 { opts.noiseSections = 2 }
+        if let targetPath = target {
+            do {
+                let url = URL(fileURLWithPath: targetPath)
+                let name = url.deletingPathExtension().lastPathComponent
+                let audio = try WAV.read(url)
+                var dbg = KickDebug()
+                let (analysis, prep) = KickAnalyzer.analyze(name: name, audio: audio, options: opts, debug: &dbg)
+                if let rd = resynth {
+                    let dir = URL(fileURLWithPath: rd)
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try KickDataset.writeResynth(analysis, prep: prep, options: opts, dir: dir)
+                }
+                let edges = NoiseBands.edges(
+                    count: opts.noiseBandCount, lo: opts.noiseLoHz,
+                    hi: min(opts.noiseHiHz, 0.45 * analysis.sampleRate))
+                let payload = SingleSampleAnalysis(noiseEdges: edges, sample: analysis)
+                let enc = JSONEncoder()
+                enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                enc.nonConformingFloatEncodingStrategy = .convertToString(
+                    positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
+                let data = try enc.encode(payload)
+                if let out = output {
+                    try data.write(to: URL(fileURLWithPath: out))
+                } else {
+                    FileHandle.standardOutput.write(data)
+                    FileHandle.standardOutput.write(Data("\n".utf8))
+                }
+                exit(0)
+            } catch {
+                fputs("analyze: \(error)\n", stderr)
+                exit(1)
+            }
+        }
         guard let ds = dataset, let out = output else {
             fputs(usage() + "\n", stderr)
             exit(2)
