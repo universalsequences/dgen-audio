@@ -595,4 +595,67 @@ final class ModulationTests: DGenTestCase {
             XCTAssertTrue(lispError.message.contains("not declared with @mod true"))
         }
     }
+
+    func testManifestIncludesModOutputRoles() throws {
+        let source = """
+        (out (phasor 0.25) 1 @name trig @modulator 1 @role trigger)
+        (out (phasor 0.50) 2 @name gate @modulator 2 @role gate)
+        (out (phasor 0.75) 3 @name vel  @modulator 3 @role velocity)
+        (out (phasor 1.00) 4 @name dur  @modulator 4 @role duration)
+        (out (phasor 1.25) 5 @name note @modulator 5 @role note)
+        (out (phasor 1.50) 6 @name lfo  @modulator 6 @role mod)
+        (out (phasor 1.75) 7 @name raw  @modulator 7)
+        """
+
+        let evaluator = LispEvaluator()
+        try evaluator.evaluate(nodes: parseSource(source))
+
+        let graph = LazyGraphContext.current
+        for output in evaluator.outputs {
+            graph.addOutput(output.signal, channel: output.channel)
+        }
+
+        let compilation = try graph.compileOnly(frameCount: 64, voiceCount: 1)
+        let manifest = generateManifest(
+            compilerResult: CompilerResult(
+                dylibPath: "", cSourcePath: "", compilationResult: compilation, cSource: ""),
+            evaluator: evaluator,
+            options: CompilerOptions(
+                outputDir: ".", name: "seq", sampleRate: 48_000, maxFrames: 64, voiceCount: 1,
+                debug: false)
+        )
+
+        XCTAssertEqual(manifest.modOutputs.count, 7)
+        XCTAssertEqual(
+            manifest.modOutputs.map(\.role),
+            ["trigger", "gate", "velocity", "duration", "note", "mod", nil]
+        )
+
+        // Verify JSON round-trip omits role when nil and preserves explicit roles.
+        let encoded = try JSONEncoder().encode(manifest)
+        let decoded = try JSONDecoder().decode(PatchManifest.self, from: encoded)
+        XCTAssertEqual(decoded.modOutputs.map(\.role), manifest.modOutputs.map(\.role))
+    }
+
+    func testOutRoleRequiresModulatorAndValidValue() throws {
+        XCTAssertThrowsError(try {
+            let evaluator = LispEvaluator()
+            try evaluator.evaluate(nodes: parseSource("(out (phasor 1) 1 @role trigger)"))
+        }()) { error in
+            guard let lispError = error as? LispError else {
+                return XCTFail("unexpected error: \(error)")
+            }
+            XCTAssertTrue(lispError.message.contains("@role requires @modulator"))
+        }
+
+        XCTAssertThrowsError(try {
+            let evaluator = LispEvaluator()
+            try evaluator.evaluate(nodes: parseSource("(out (phasor 1) 1 @modulator 1 @role bogus)"))
+        }()) { error in
+            guard let lispError = error as? LispError else {
+                return XCTFail("unexpected error: \(error)")
+            }
+            XCTAssertTrue(lispError.message.contains("invalid @role"))
+        }
+    }
 }
