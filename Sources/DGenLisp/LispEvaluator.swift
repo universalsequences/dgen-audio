@@ -139,6 +139,9 @@ struct OutputInfo {
   let signal: Signal
   let name: String?
   let modulatorSlot: Int?
+  /// Optional host routing role declared via `@role <role>` on `@modulator`
+  /// outputs (`trigger`, `gate`, `velocity`, `duration`, `note`, `mod`).
+  var modulatorRole: String? = nil
   /// `@amp true`: the voice's amp-activity flag (nonzero while the voice is
   /// audible), so a host can retire a released voice once it reads 0.
   let amp: Bool
@@ -168,6 +171,7 @@ struct TensorOutputInfo {
   let signal: SignalTensor
   let name: String?
   let modulatorSlot: Int?
+  var modulatorRole: String? = nil
 }
 
 struct InputInfo {
@@ -2223,9 +2227,27 @@ class LispEvaluator {
 
     let name = attrValue(attributes, "@name")
     let modulatorSlot = try parseOptionalPositiveIntAttribute(attributes, "@modulator")
-    // Dataset training reads the audio output only; host-facing amp/modulator outputs of the
-    // instrument are skipped.
-    if dataset != nil && (modulatorSlot != nil || parseBoolAttr(attributes, "@amp")) {
+    let modulatorRole: String?
+    if let rawRole = attrValue(attributes, "@role") {
+      guard modulatorSlot != nil else {
+        throw LispError.invalidArgument("@role requires @modulator on out")
+      }
+      let normalized = rawRole.lowercased()
+      let validRoles: Set<String> = ["trigger", "gate", "velocity", "duration", "note", "mod"]
+      guard validRoles.contains(normalized) else {
+        throw LispError.invalidArgument(
+          "invalid @role '\(rawRole)' on out; expected one of: trigger, gate, velocity, duration, note, mod"
+        )
+      }
+      modulatorRole = normalized
+    } else {
+      modulatorRole = nil
+    }
+    // Dataset training and offline batched evaluation read audio outputs only;
+    // host-facing amp/modulator outputs of the instrument are skipped.
+    if (dataset != nil || skipHostOnlyOutputs)
+      && (modulatorSlot != nil || parseBoolAttr(attributes, "@amp"))
+    {
       return .none
     }
     if let modulatorSlot,
@@ -2255,23 +2277,26 @@ class LispEvaluator {
     case .signalTensor(let signal):
       tensorOutputs.append(
         TensorOutputInfo(
-          channel: channel, signal: signal, name: name, modulatorSlot: modulatorSlot))
+          channel: channel, signal: signal, name: name, modulatorSlot: modulatorSlot,
+          modulatorRole: modulatorRole))
     case .tensor(let tensor):
       tensorOutputs.append(
         TensorOutputInfo(
           channel: channel, signal: SignalTensor.lift(tensor), name: name,
-          modulatorSlot: modulatorSlot))
+          modulatorSlot: modulatorSlot, modulatorRole: modulatorRole))
     default:
       let signal = try requireSignal(value)
       if let lanes = batchLaneCount {
         let lifted = Tensor([Float](repeating: 1, count: lanes)) * signal
         tensorOutputs.append(
           TensorOutputInfo(
-            channel: channel, signal: lifted, name: name, modulatorSlot: modulatorSlot))
+            channel: channel, signal: lifted, name: name, modulatorSlot: modulatorSlot,
+            modulatorRole: modulatorRole))
       } else {
         outputs.append(
           OutputInfo(
-            channel: channel, signal: signal, name: name, modulatorSlot: modulatorSlot, amp: amp))
+            channel: channel, signal: signal, name: name, modulatorSlot: modulatorSlot,
+            modulatorRole: modulatorRole, amp: amp))
       }
     }
 
