@@ -709,6 +709,63 @@ extension SignalTensor {
         // Fallback - return the summed output
         return graph.readOutputs(context: context)
     }
+
+    /// Compile this SignalTensor once into a reusable runner so subsequent
+    /// forward batches only update input Tensor buffers and dispatch the
+    /// compiled Metal/C kernels with zero graph rebuild or shader recompilation.
+    public func compileRunner(frames: Int = DGenConfig.defaultFrameCount) throws -> CompiledSignalTensorRunner {
+        let sumNode = graph.node(.sum, [nodeId])
+        let _ = graph.node(.output(0), [sumNode])
+        graph.graph.materializeNodes.insert(nodeId)
+
+        let context = try graph.compile(frameCount: frames)
+        guard let tensorId = self.tensorId ?? graph.graph.nodeToTensor[nodeId] else {
+            throw DGenLazyError.cannotRealizeDerivedTensor
+        }
+        return CompiledSignalTensorRunner(
+            graph: graph,
+            context: context,
+            outputTensorId: tensorId,
+            frames: frames,
+            shape: shape
+        )
+    }
+}
+
+/// Reusable compiled forward runner for a `SignalTensor` (e.g. `[B]`-lane GPU
+/// synth evaluation). Calling `run(updates:)` writes new tensor values into the
+/// existing `Graph` and dispatches the compiled Metal/C kernels directly.
+public final class CompiledSignalTensorRunner {
+    private let graph: LazyGraph
+    private let context: ExecutionContext
+    private let outputTensorId: TensorID
+    public let frames: Int
+    public let shape: Shape
+
+    init(
+        graph: LazyGraph,
+        context: ExecutionContext,
+        outputTensorId: TensorID,
+        frames: Int,
+        shape: Shape
+    ) {
+        self.graph = graph
+        self.context = context
+        self.outputTensorId = outputTensorId
+        self.frames = frames
+        self.shape = shape
+    }
+
+    public func run(updates: [(Tensor, [Float])]) throws -> [Float] {
+        for (tensor, values) in updates {
+            tensor.updateDataLazily(values)
+        }
+        try graph.run(context: context, preserveState: false)
+        guard let data = graph.readTensorData(context: context, tensorId: outputTensorId) else {
+            throw DGenLazyError.cannotRealizeDerivedTensor
+        }
+        return data
+    }
 }
 
 extension LazyGraph {
