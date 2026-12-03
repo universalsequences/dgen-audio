@@ -143,6 +143,87 @@ stage(name="triode_cc", tags={"tube", "gain"}, supply=300.0,
               Param("Rk", 1.5e3), Param("Ck", 22e-6), Param("Rp", 100e3, learn=False),
               Param("Cl", 100e-12), Param("Cout", 22e-9), Param("RL", 1e6, learn=False)])
 
+stage(name="triode_sag", tags={"tube", "gain", "sag"}, supply=300.0,
+      doc="12AX7 common-cathode stage with B+ power-supply sag: a series rectifier/dropping "
+          "resistor Rsag and reservoir capacitor Csag feed the plate rail so hot transients "
+          "dynamically droop B+ and bloom on recovery. Rp is the impedance reference.",
+      parts=["(resistor {p}Rsag {s} {p}vdd {Rsag})",
+             "(capacitor {p}Csag {p}vdd gnd {Csag})",
+             "(capacitor {p}Cin {i} {p}b {Cin})",
+             "(resistor {p}Rg {p}b gnd {Rg})",
+             "(resistor {p}Rgs {p}b {p}g {Rgs})",
+             "(triode {p}V {p}g {p}pl {p}k)",
+             "(resistor {p}Rk {p}k gnd {Rk})",
+             "(capacitor {p}Ck {p}k gnd {Ck})",
+             "(resistor {p}Rp {p}vdd {p}pl {Rp})",
+             "(capacitor {p}Cl {p}pl gnd {Cl})",
+             "(capacitor {p}Cout {p}pl {o} {Cout})",
+             "(resistor {p}RL {o} gnd {RL})"],
+      params=[Param("Rsag", 22e3), Param("Csag", 2.2e-6),
+              Param("Cin", 22e-9), Param("Rg", 1e6, learn=False), Param("Rgs", 68e3, learn=False),
+              Param("Rk", 1.5e3), Param("Ck", 22e-6), Param("Rp", 100e3, learn=False),
+              Param("Cl", 100e-12), Param("Cout", 22e-9), Param("RL", 1e6, learn=False)])
+
+stage(name="jfet_cs", tags={"jfet", "gain"}, supply=18.0,
+      doc="N-channel JFET common-source gain stage (2N5457 / console FET style): "
+          "self-biased bypassed source, drain load Rd (impedance reference), AC-coupled output.",
+      parts=["(capacitor {p}Cin {i} {p}g {Cin})",
+             "(resistor {p}Rg {p}g gnd {Rg})",
+             "(jfet {p}J {p}g {p}d {p}s :beta {Beta} :vp {Vp} :lambda 0.01)",
+             "(resistor {p}Rd {s} {p}d {Rd})",
+             "(resistor {p}Rs {p}s gnd {Rs})",
+             "(capacitor {p}Cs {p}s gnd {Cs})",
+             "(capacitor {p}Cout {p}d {o} {Cout})",
+             "(resistor {p}RL {o} gnd {RL})"],
+      params=[Param("Cin", 100e-9), Param("Rg", 1e6, learn=False),
+              Param("Beta", 1.5e-3), Param("Vp", 2.2),
+              Param("Rd", 10e3, learn=False), Param("Rs", 1.8e3), Param("Cs", 22e-6),
+              Param("Cout", 100e-9), Param("RL", 100e3, learn=False)])
+
+stage(name="diff_pair", tags={"transistor", "gain", "symmetric"}, supply=15.0,
+      doc="Matched NPN BJT long-tailed differential pair: symmetric odd-harmonic tanh "
+          "transfer characteristic (classic console / tape / VCA saturation). Rc is the "
+          "impedance reference.",
+      parts=["(capacitor {p}Cin {i} {p}b1 {Cin})",
+             "(resistor {p}Rb1a {s} {p}b1 {Rba})",
+             "(resistor {p}Rb1b {p}b1 gnd {Rbb})",
+             "(resistor {p}Rb2a {s} {p}b2 {Rba})",
+             "(resistor {p}Rb2b {p}b2 gnd {Rbb})",
+             "(capacitor {p}Cb2 {p}b2 gnd 10e-6)",
+             "(bjt {p}Q1 {p}b1 {p}c1 {p}e :is 1e-14 :bf {Bf} :br 1)",
+             "(bjt {p}Q2 {p}b2 {p}c2 {p}e :is 1e-14 :bf {Bf} :br 1)",
+             "(resistor {p}Rc1 {s} {p}c1 {Rc})",
+             "(resistor {p}Rc2 {s} {p}c2 {Rc})",
+             "(resistor {p}Re {p}e gnd {Re})",
+             "(capacitor {p}Cout {p}c2 {o} {Cout})",
+             "(resistor {p}RL {o} gnd {RL})"],
+      params=[Param("Cin", 220e-9), Param("Rba", 47e3, learn=False), Param("Rbb", 22e3, learn=False),
+              Param("Bf", 200.0), Param("Rc", 4.7e3, learn=False), Param("Re", 3.3e3),
+              Param("Cout", 220e-9), Param("RL", 100e3, learn=False)])
+
+stage(name="transformer_iron", tags={"magnetic", "transformer", "clipper"},
+      doc="Saturating audio transformer stage: source resistance Rs driving an iron-core "
+          "transformer into fixed load RL (impedance reference). Saturates low frequencies "
+          "first via flux integration (phi = integral v dt) with optional magnetic hysteresis.",
+      parts=["(capacitor {p}Cin {i} {p}a {Cin})",
+             "(resistor {p}Rs {p}a {p}p {Rs})",
+             "(transformer {p}T {p}p gnd {o} gnd :l {L} :ratio 1.0 :isat {Isat} :rw {Rw} :rc {Rc} :hys {Hys})",
+             "(resistor {p}RL {o} gnd {RL})"],
+      params=[Param("Cin", 4.7e-6), Param("Rs", 600.0), Param("L", 1.2), Param("Isat", 8e-3),
+              Param("Rw", 50.0), Param("Rc", 12e3), Param("Hys", 0.12, unit=True),
+              Param("RL", 10e3, learn=False)])
+
+stage(name="lc_pultec", tags={"magnetic", "filter"},
+      doc="Passive series-RLC resonant shunt network (Pultec / inductor EQ building block): "
+          "series R1 into a resonant L-C-Rd shunt leg to ground and output load RL (reference).",
+      parts=["(resistor {p}R1 {i} {o} {R1})",
+             "(inductor {p}L {o} {p}m {L})",
+             "(capacitor {p}C {p}m {p}d {C})",
+             "(resistor {p}Rd {p}d gnd {Rd})",
+             "(resistor {p}RL {o} gnd {RL})"],
+      params=[Param("R1", 2.2e3), Param("L", 0.25), Param("C", 100e-9), Param("Rd", 470.0),
+              Param("RL", 10e3, learn=False)])
+
 stage(name="opamp_noninv", tags={"opamp", "gain"},
       doc="Non-inverting op-amp gain stage: input coupling, Rf||Cf feedback, a "
           "series R1-C1 leg to ground. R1 is the impedance reference.",

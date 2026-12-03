@@ -203,6 +203,9 @@ struct ManifestModOutput: Codable {
     let channel: Int
     let name: String?
     let range: String
+    /// Optional sequencer/routing role declared via `@role <role>`
+    /// (`trigger`, `gate`, `velocity`, `duration`, `note`, `mod`).
+    let role: String?
 }
 
 struct ManifestAmpOutput: Codable {
@@ -366,7 +369,8 @@ func generateManifest(
             slot: slot,
             channel: output.channel,
             name: output.name,
-            range: "unipolar"
+            range: "unipolar",
+            role: output.modulatorRole
         )
     }
     .sorted { $0.slot < $1.slot }

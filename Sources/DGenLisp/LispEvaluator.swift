@@ -139,6 +139,9 @@ struct OutputInfo {
   let signal: Signal
   let name: String?
   let modulatorSlot: Int?
+  /// Optional host routing role declared via `@role <role>` on `@modulator`
+  /// outputs (`trigger`, `gate`, `velocity`, `duration`, `note`, `mod`).
+  var modulatorRole: String? = nil
   /// `@amp true`: the voice's amp-activity flag (nonzero while the voice is
   /// audible), so a host can retire a released voice once it reads 0.
   let amp: Bool
@@ -168,6 +171,7 @@ struct TensorOutputInfo {
   let signal: SignalTensor
   let name: String?
   let modulatorSlot: Int?
+  var modulatorRole: String? = nil
 }
 
 struct InputInfo {
@@ -209,6 +213,9 @@ class LispEvaluator {
   var probes: [ProbeInfo] = []
   /// `--no-probes`: `probe` is a plain identity with no channel or manifest entry.
   var probesEnabled: Bool = true
+  /// When true (offline batch forward/autograd evaluation), skip host-facing
+  /// `@amp` and `@modulator` outputs just as dataset training does.
+  var skipHostOnlyOutputs: Bool = false
   var inputs: [InputInfo] = []
   /// Modulator slots claimed by `(ext N)`: the host feeds slot N from its ext
   /// input N instead of a configurable modulation source.
@@ -599,6 +606,10 @@ class LispEvaluator {
     }
     let attrs = try parseTrailingAttributes(elements, startIndex: 2, form: "make-history")
     if attrValue(attrs, "@shape") != nil {
+      if let lanes = batchLaneCount {
+        throw LispError.typeError(
+          "make-history '\(name)': batched lane mode (lanes=\(lanes)) does not yet lift tensor-shaped histories (@shape \(attrValue(attrs, "@shape") ?? ""))")
+      }
       try makeTensorHistoryBinding(name: name, attrs: attrs, form: "make-history")
       if macroDepth == 0, let history = tensorHistoryBindings[name] {
         bindingShapes[name] = BindingShape(kind: .tensorHistory, shape: history.shape)
@@ -653,6 +664,10 @@ class LispEvaluator {
   private func evaluateMakeTensorHistory(_ elements: [ASTNode]) throws -> EvalResult {
     guard elements.count >= 2, case .atom(let name) = elements[1] else {
       throw LispError.parseError("make-tensor-history requires a name")
+    }
+    if let lanes = batchLaneCount {
+      throw LispError.typeError(
+        "make-tensor-history '\(name)': batched lane mode (lanes=\(lanes)) does not yet lift tensor-shaped histories")
     }
     let attrs = try parseTrailingAttributes(elements, startIndex: 2, form: "make-tensor-history")
     try makeTensorHistoryBinding(name: name, attrs: attrs, form: "make-tensor-history")
@@ -1179,7 +1194,28 @@ class LispEvaluator {
     guard args.count == 2 else {
       throw LispError.invalidArgument("\(name) requires condition and scalar/tuple body")
     }
-    let condition = try asSignal(evaluateAST(args[0]), op: name)
+    let condValue = try promoteToValue(evaluateAST(args[0]))
+    if batchLaneCount != nil || tensorShape(of: condValue) != nil {
+      // In batched lane mode, lanes can diverge on the gate condition, so a
+      // whole-block skip is invalid; predicate each output lane via gswitch.
+      let body = try evaluateAST(args[1])
+      func maskLane(_ value: EvalResult) throws -> EvalResult {
+        if case .tuple(let values) = value { return .tuple(try values.map(maskLane)) }
+        let shape = broadcastShapeOf([condValue, value])
+        guard !shape.isEmpty else {
+          return .signal(DGenLazy.gswitch(
+            try asSignal(condValue, op: name),
+            try asSignal(value, op: name),
+            Signal.constant(0)))
+        }
+        return .signalTensor(DGenLazy.gswitch(
+          try asSignalTensor(condValue, shape: shape, op: name),
+          try asSignalTensor(value, shape: shape, op: name),
+          SignalTensor.lift(Signal.constant(0), shape: shape)))
+      }
+      return try maskLane(body)
+    }
+    let condition = try asSignal(condValue, op: name)
     let lazy = LazyGraphContext.current
     let watermark = lazy.nodeWatermark
     let body = try evaluateAST(args[1])
@@ -1719,8 +1755,21 @@ class LispEvaluator {
       throw LispError.invalidArgument("latch requires 2 arguments (value, trigger)")
     }
     let value = try promoteToValue(evaluateAST(args[0]))
-    let trigger = try requireSignal(evaluateAST(args[1]))
+    let triggerVal = try promoteToValue(evaluateAST(args[1]))
+    if tensorShape(of: triggerVal) != nil {
+      let shape = broadcastShapeOf([value, triggerVal])
+      let trigST = try asSignalTensor(triggerVal, shape: shape, op: "latch")
+      let valST = try asSignalTensor(value, shape: shape, op: "latch")
+      let zeroST = SignalTensor.lift(Signal.constant(0), shape: shape)
+      let hist = TensorHistory(shape: shape)
+      let held = DGenLazy.gswitch(trigST > zeroST, valST, hist.read())
+      _ = hist.write(held)
+      return .signalTensor(held)
+    }
+    let trigger = try requireSignal(triggerVal)
     switch value {
+    case .float(let f):
+      return .signal(Signal.latch(Signal.constant(f), when: trigger))
     case .signal(let signal):
       return .signal(Signal.latch(signal, when: trigger))
     case .signalTensor(let tensor):
@@ -2223,9 +2272,27 @@ class LispEvaluator {
 
     let name = attrValue(attributes, "@name")
     let modulatorSlot = try parseOptionalPositiveIntAttribute(attributes, "@modulator")
-    // Dataset training reads the audio output only; host-facing amp/modulator outputs of the
-    // instrument are skipped.
-    if dataset != nil && (modulatorSlot != nil || parseBoolAttr(attributes, "@amp")) {
+    let modulatorRole: String?
+    if let rawRole = attrValue(attributes, "@role") {
+      guard modulatorSlot != nil else {
+        throw LispError.invalidArgument("@role requires @modulator on out")
+      }
+      let normalized = rawRole.lowercased()
+      let validRoles: Set<String> = ["trigger", "gate", "velocity", "duration", "note", "mod"]
+      guard validRoles.contains(normalized) else {
+        throw LispError.invalidArgument(
+          "invalid @role '\(rawRole)' on out; expected one of: trigger, gate, velocity, duration, note, mod"
+        )
+      }
+      modulatorRole = normalized
+    } else {
+      modulatorRole = nil
+    }
+    // Dataset training and offline batched evaluation read audio outputs only;
+    // host-facing amp/modulator outputs of the instrument are skipped.
+    if (dataset != nil || skipHostOnlyOutputs)
+      && (modulatorSlot != nil || parseBoolAttr(attributes, "@amp"))
+    {
       return .none
     }
     if let modulatorSlot,
@@ -2255,23 +2322,26 @@ class LispEvaluator {
     case .signalTensor(let signal):
       tensorOutputs.append(
         TensorOutputInfo(
-          channel: channel, signal: signal, name: name, modulatorSlot: modulatorSlot))
+          channel: channel, signal: signal, name: name, modulatorSlot: modulatorSlot,
+          modulatorRole: modulatorRole))
     case .tensor(let tensor):
       tensorOutputs.append(
         TensorOutputInfo(
           channel: channel, signal: SignalTensor.lift(tensor), name: name,
-          modulatorSlot: modulatorSlot))
+          modulatorSlot: modulatorSlot, modulatorRole: modulatorRole))
     default:
       let signal = try requireSignal(value)
       if let lanes = batchLaneCount {
         let lifted = Tensor([Float](repeating: 1, count: lanes)) * signal
         tensorOutputs.append(
           TensorOutputInfo(
-            channel: channel, signal: lifted, name: name, modulatorSlot: modulatorSlot))
+            channel: channel, signal: lifted, name: name, modulatorSlot: modulatorSlot,
+            modulatorRole: modulatorRole))
       } else {
         outputs.append(
           OutputInfo(
-            channel: channel, signal: signal, name: name, modulatorSlot: modulatorSlot, amp: amp))
+            channel: channel, signal: signal, name: name, modulatorSlot: modulatorSlot,
+            modulatorRole: modulatorRole, amp: amp))
       }
     }
 
@@ -2287,6 +2357,7 @@ class LispEvaluator {
       throw LispError.invalidArgument("probe requires exactly 1 argument (signal)")
     }
     let value = try evaluateAST(args[0])
+    guard probesEnabled else { return value }
     let signal: Signal
     switch value {
     case .signalTensor, .tensor:
@@ -2297,7 +2368,6 @@ class LispEvaluator {
       }
       signal = try requireSignal(value)
     }
-    guard probesEnabled else { return value }
 
     let id = attrValue(attributes, "@id").map(unquote) ?? "probe-\(probes.count)"
     if id.isEmpty {

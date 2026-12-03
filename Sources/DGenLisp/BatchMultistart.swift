@@ -165,9 +165,11 @@ enum BatchMultistart {
 
     static func evaluate(
         z: [Tensor], transforms: [DirectionTrainer.TransformedParam],
-        parameterValues: [String: Float], nodes: [ASTNode], lanes: Int
+        parameterValues: [String: Float], nodes: [ASTNode], lanes: Int,
+        sourceDirectory: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     ) throws -> SignalTensor {
         let evaluator = LispEvaluator(
+            sourceDirectory: sourceDirectory,
             batchLaneCount: lanes,
             batchParameterValues: naturalTensors(
                 z: z, transforms: transforms,
@@ -230,6 +232,8 @@ enum BatchMultistart {
         parameterValues: [String: Float], nodes: [ASTNode],
         target: [Float], crop: Int, sampleRate: Float,
         steps: Int, options: TrainOptions,
+        sourceDirectory: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
+        learningRate: Float = DirectionTrainer.transformedLR,
         progress: ((Int, Float) throws -> Void)? = nil
     ) throws -> [[Float]] {
         let lanes = candidates.count
@@ -243,7 +247,7 @@ enum BatchMultistart {
         for step in 1...steps {
             let output = try evaluate(
                 z: z, transforms: transforms, parameterValues: parameterValues,
-                nodes: nodes, lanes: lanes)
+                nodes: nodes, lanes: lanes, sourceDirectory: sourceDirectory)
             let targetSignal = ones * targetTensor.toSignal(maxFrames: crop)
             let loss = DirectionTrainer.multiResolutionSpectralLoss(
                 synth: output, target: targetSignal, frames: crop)
@@ -254,7 +258,7 @@ enum BatchMultistart {
                 throw TrainProtocolError("batched refinement loss diverged at epoch \(step)")
             }
             let scheduleProgress = Float(step - 1) / Float(max(steps - 1, 1))
-            let lr = DirectionTrainer.transformedLR
+            let lr = learningRate
                 * (0.05 + 0.95 * 0.5 * (1 + Foundation.cos(Float.pi * scheduleProgress)))
             for p in z.indices {
                 guard let gradients = z[p].grad?.getData(), let values = z[p].getData() else { continue }
@@ -318,7 +322,7 @@ enum BatchMultistart {
     }
 }
 
-private extension DirectionTrainer {
+extension DirectionTrainer {
     static func multiResolutionSpectralLoss(
         synth: SignalTensor, target: SignalTensor, frames: Int
     ) -> Signal {

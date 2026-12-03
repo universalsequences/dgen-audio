@@ -74,7 +74,7 @@ extension LazyGraph {
   ) -> [SignalTensor] {
     let newtonId = node(.circuitNewton(spec), inputs)
     var out: [SignalTensor] = [SignalTensor(nodeId: newtonId, graph: self, shape: shape)]
-    for p in 1..<spec.distinctPorts {
+    for p in 1..<spec.outputCount {
       let portId = node(.circuitNewtonPort(p), [newtonId])
       out.append(SignalTensor(nodeId: portId, graph: self, shape: shape))
     }
@@ -82,13 +82,13 @@ extension LazyGraph {
   }
 
   /// Creates an inline converging circuit Newton solver (detached) returning one
-  /// scalar `Signal` per distinct port (mono mode).
+  /// scalar `Signal` per output (mono or multi-lane SIMD tuple mode).
   public func circuitNewtonScalar(
     spec: CircuitNewtonSpec, inputs: [NodeID]
   ) -> [Signal] {
     let newtonId = node(.circuitNewton(spec), inputs)
     var out: [Signal] = [Signal(nodeId: newtonId, graph: self)]
-    for p in 1..<spec.distinctPorts {
+    for p in 1..<spec.outputCount {
       let portId = node(.circuitNewtonPort(p), [newtonId])
       out.append(Signal(nodeId: portId, graph: self))
     }
