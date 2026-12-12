@@ -122,7 +122,7 @@ extension SignalTensor {
 // MARK: - Matrix multiply over frame-varying tensors
 
 extension SignalTensor {
-  /// Matrix multiply: A[M,K] @ B[K,N] -> C[M,N], evaluated per frame.
+  /// Matrix multiply: A[B..., M, K] @ B[B..., K, N] -> C[B..., M, N], evaluated per frame.
   ///
   /// `Graph.matmul` lowers to reshape/transpose views plus a broadcast multiply
   /// and an axis sum — all shape-generic and frame-safe — so a frame-varying
@@ -130,8 +130,9 @@ extension SignalTensor {
   public func matmul(_ other: SignalTensor) throws -> SignalTensor {
     graph.markDirty()
     let nodeId = try graph.graph.matmul(self.nodeId, other.nodeId)
+    let outShape = Array(shape.dropLast(2)) + [shape[shape.count - 2], other.shape[other.shape.count - 1]]
     return SignalTensor(
-      nodeId: nodeId, graph: graph, shape: [shape[0], other.shape[1]],
+      nodeId: nodeId, graph: graph, shape: outShape,
       requiresGrad: requiresGrad || other.requiresGrad)
   }
 

@@ -597,28 +597,6 @@ func buildRegions(
       continue
     }
 
-    // Classify nodes as scalar (emitted outside element loop) or tensor.
-    // View-only ops (reshape, transpose, shrink) are tensor-shaped metadata that
-    // set ctx.values; they must be emitted so downstream ops find their inputs.
-    //
-    // Self-iterating ops (hopTensorNoise, overlapAdd, acceleratedFFT, …) emit
-    // their own `b.loop` / vDSP calls and DO NOT want to be wrapped in an
-    // additional element loop — doing so multiplies their work by the region
-    // size. Route them through the scalar path so they're emitted once.
-    var scalarNodes: [NodeID] = []
-    var tensorNodes: [NodeID] = []
-    for idx in nodeRange {
-      let nodeId = block.nodes[idx]
-      guard let node = g.nodes[nodeId] else { continue }
-      if node.op.emitsInternalIteration {
-        scalarNodes.append(nodeId)
-      } else if case .tensor = node.shape {
-        tensorNodes.append(nodeId)
-      } else if !node.op.isViewOnly {
-        scalarNodes.append(nodeId)
-      }
-    }
-
     // Check if this region contains only conv/cumsum/gather (which has its own parallelRange)
     let firstNodeId = block.nodes[transition.nodeIndex]
     let isConvOnly: Bool
@@ -648,11 +626,55 @@ func buildRegions(
       hopCounter = nil
     }
 
-    regions.append(
-      EmissionRegion(
-        scalarNodes: scalarNodes, tensorNodes: tensorNodes, shape: transition.shape,
-        isConvOnly: isConvOnly, isSkipped: false, hopCounter: hopCounter
-      ))
+    // Classify nodes as scalar (emitted outside element loop) or tensor while
+    // preserving topological order: `emitRegion` always emits `scalarNodes`
+    // before `tensorNodes`, so whenever a scalar/self-iterating node (such as
+    // `.sum` reducing a tensor produced in this region) appears AFTER tensor
+    // nodes in `nodeRange`, flush the preceding tensor sub-region first so the
+    // scalar consumer sees the freshly written tensor values rather than stale
+    // memory from the previous frame/hop.
+    var scalarNodes: [NodeID] = []
+    var tensorNodes: [NodeID] = []
+    var emittedSubRegions = 0
+    var pendingTensorSet = Set<NodeID>()
+    for idx in nodeRange {
+      let nodeId = block.nodes[idx]
+      guard let node = g.nodes[nodeId] else { continue }
+      let isScalarOrSelfIterating =
+        node.op.emitsInternalIteration
+        || (({ if case .tensor = node.shape { return false }; return !node.op.isViewOnly })())
+      if isScalarOrSelfIterating {
+        // Only split when this node actually consumes a tensor produced by the
+        // pending sub-region; otherwise hoisting it ahead of the element loop
+        // is safe (and is what cross-region/outbound analysis assumes).
+        let consumesPendingTensor = !tensorNodes.isEmpty
+          && node.inputs.contains(where: { pendingTensorSet.contains($0) })
+        if consumesPendingTensor {
+          regions.append(
+            EmissionRegion(
+              scalarNodes: scalarNodes, tensorNodes: tensorNodes, shape: transition.shape,
+              isConvOnly: isConvOnly && emittedSubRegions == 0, isSkipped: false,
+              hopCounter: hopCounter
+            ))
+          emittedSubRegions += 1
+          scalarNodes = []
+          tensorNodes = []
+          pendingTensorSet = []
+        }
+        scalarNodes.append(nodeId)
+      } else if case .tensor = node.shape {
+        tensorNodes.append(nodeId)
+        pendingTensorSet.insert(nodeId)
+      }
+    }
+
+    if !scalarNodes.isEmpty || !tensorNodes.isEmpty {
+      regions.append(
+        EmissionRegion(
+          scalarNodes: scalarNodes, tensorNodes: tensorNodes, shape: transition.shape,
+          isConvOnly: isConvOnly && emittedSubRegions == 0, isSkipped: false, hopCounter: hopCounter
+        ))
+    }
   }
 
   if ProcessInfo.processInfo.environment["DGEN_DEBUG_REGIONS"] != nil {
