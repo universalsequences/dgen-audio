@@ -1212,7 +1212,9 @@ extension Graph {
   ///   - a: Left matrix of shape `[M, K]`
   ///   - b: Right matrix of shape `[K, N]`
   /// - Returns: Result matrix of shape `[M, N]`
-  /// - Throws: If inputs aren't 2D or inner dimensions don't match
+  /// Matrix multiplication (supports 2D `[M, K] @ [K, N]` and N-D batched `[B..., M, K] @ [B..., K, N]`)
+  ///
+  /// - Throws: If inputs have rank < 2, mismatched batch dimensions, or mismatched inner dimensions
   public func matmul(_ a: NodeID, _ b: NodeID) throws -> NodeID {
     // Get shapes from nodes - works even for derived tensor ops like (tensor * scalar)
     guard let aNode = nodes[a], case .tensor(let aShape) = aNode.shape,
@@ -1221,32 +1223,42 @@ extension Graph {
       throw DGenError.tensorError(op: "matmul", reason: "requires tensor inputs")
     }
 
-    guard aShape.count == 2, bShape.count == 2 else {
+    guard aShape.count >= 2, bShape.count >= 2, aShape.count == bShape.count else {
       throw DGenError.tensorError(
         op: "matmul",
-        reason: "requires 2D tensors, got \(aShape.count)D and \(bShape.count)D")
+        reason: "requires matching >=2D tensors, got \(aShape.count)D and \(bShape.count)D")
     }
 
-    let M = aShape[0]
-    let K = aShape[1]
-    let N = bShape[1]
-
-    guard bShape[0] == K else {
+    let rank = aShape.count
+    let batch = Array(aShape.dropLast(2))
+    let bBatch = Array(bShape.dropLast(2))
+    guard batch == bBatch else {
       throw DGenError.tensorError(
-        op: "matmul", reason: "dimension mismatch: [\(M),\(K)] @ [\(bShape[0]),\(N)]")
+        op: "matmul",
+        reason: "batch dimension mismatch: \(aShape) @ \(bShape)")
     }
 
-    // A: [M, K] -> [M, 1, K]
-    let aReshaped = try reshape(a, to: [M, 1, K])
+    let M = aShape[rank - 2]
+    let K = aShape[rank - 1]
+    let N = bShape[rank - 1]
 
-    // B: [K, N] -> [1, N, K] (transpose then reshape)
-    let bTransposed = try transpose(b, axes: [1, 0])  // [K, N] -> [N, K]
-    let bReshaped = try reshape(bTransposed, to: [1, N, K])
+    guard bShape[rank - 2] == K else {
+      throw DGenError.tensorError(
+        op: "matmul", reason: "dimension mismatch: \(aShape) @ \(bShape)")
+    }
 
-    // Broadcast multiply: [M, 1, K] * [1, N, K] -> [M, N, K]
-    let product = n(.mul, [aReshaped, bReshaped], shape: .tensor([M, N, K]))
+    // A: [B..., M, K] -> [B..., M, 1, K]
+    let aReshaped = try reshape(a, to: batch + [M, 1, K])
 
-    // Sum along last axis: [M, N, K] -> [M, N]
+    // B: [B..., K, N] -> [B..., N, K] -> [B..., 1, N, K]
+    let bAxes = Array(0..<(rank - 2)) + [rank - 1, rank - 2]
+    let bTransposed = try transpose(b, axes: bAxes)
+    let bReshaped = try reshape(bTransposed, to: batch + [1, N, K])
+
+    // Broadcast multiply: [B..., M, 1, K] * [B..., 1, N, K] -> [B..., M, N, K]
+    let product = n(.mul, [aReshaped, bReshaped], shape: .tensor(batch + [M, N, K]))
+
+    // Sum along last axis: [B..., M, N, K] -> [B..., M, N]
     return try sum(product, axis: -1)
   }
 

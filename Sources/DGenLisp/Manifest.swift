@@ -216,19 +216,33 @@ struct ManifestAmpOutput: Codable {
 struct ManifestProbe: Codable {
     let id: String
     let occurrence: Int
-    /// 0-indexed output channel, like `ampOutput.channel`.
-    let channel: Int
+    /// 0-indexed output channel for scalar probes, like `ampOutput.channel`.
+    let channel: Int?
+    /// Physical memory cell offset for tensor probes.
+    let cellId: Int?
+    /// Tensor shape for tensor probes.
+    let shape: [Int]?
     let view: String
     let name: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, occurrence, channel, view, name
+        case id, occurrence, channel, cellId, shape, view, name
     }
 
-    init(id: String, occurrence: Int, channel: Int, view: String, name: String?) {
+    init(
+        id: String,
+        occurrence: Int,
+        channel: Int?,
+        cellId: Int? = nil,
+        shape: [Int]? = nil,
+        view: String,
+        name: String?
+    ) {
         self.id = id
         self.occurrence = occurrence
         self.channel = channel
+        self.cellId = cellId
+        self.shape = shape
         self.view = view
         self.name = name
     }
@@ -237,7 +251,9 @@ struct ManifestProbe: Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         occurrence = try container.decode(Int.self, forKey: .occurrence)
-        channel = try container.decode(Int.self, forKey: .channel)
+        channel = try container.decodeIfPresent(Int.self, forKey: .channel)
+        cellId = try container.decodeIfPresent(Int.self, forKey: .cellId)
+        shape = try container.decodeIfPresent([Int].self, forKey: .shape)
         view = try container.decode(String.self, forKey: .view)
         name = try container.decodeIfPresent(String.self, forKey: .name)
     }
@@ -247,7 +263,15 @@ struct ManifestProbe: Codable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id)
         try container.encode(occurrence, forKey: .occurrence)
-        try container.encode(channel, forKey: .channel)
+        if let channel {
+            try container.encode(channel, forKey: .channel)
+        }
+        if let cellId {
+            try container.encode(cellId, forKey: .cellId)
+        }
+        if let shape {
+            try container.encode(shape, forKey: .shape)
+        }
         try container.encode(view, forKey: .view)
         if let name {
             try container.encode(name, forKey: .name)
@@ -380,9 +404,15 @@ func generateManifest(
     }
 
     let manifestProbes = evaluator.probes.map { probe in
-        ManifestProbe(
-            id: probe.id, occurrence: probe.occurrence, channel: probe.channel,
-            view: probe.view, name: probe.name)
+        let physicalCellId = probe.cellId.map { cellMappings[$0] ?? $0 }
+        return ManifestProbe(
+            id: probe.id,
+            occurrence: probe.occurrence,
+            channel: probe.channel,
+            cellId: physicalCellId,
+            shape: probe.shape,
+            view: probe.view,
+            name: probe.name)
     }
 
     let paramsByName = Dictionary(

@@ -13,6 +13,23 @@ public func partitionIntoBlocks(
     let isScalar = scalar.contains(nodeId)
     let frameOrder: FrameOrder = isScalar ? .sequential : .parallel
 
+    // `.circuitNewtonPort` is a projection of an extra output variable defined by
+    // its parent `.circuitNewton` UOp. Co-locate it in the parent's block so
+    // `wireCrossBlockGlobals` exports the extra output variable whenever a later
+    // block reads it.
+    if let node = g.nodes[nodeId], case .circuitNewtonPort = node.op,
+      let newtonId = node.inputs.first
+    {
+      if let current = currentBlock, current.nodes.contains(newtonId) {
+        currentBlock!.nodes.append(nodeId)
+        continue
+      }
+      if let targetBlockIdx = blocks.firstIndex(where: { $0.nodes.contains(newtonId) }) {
+        blocks[targetBlockIdx].nodes.append(nodeId)
+        continue
+      }
+    }
+
     // Special handling for output nodes - they go in the same block as their dependencies.
     // Value inputs only: temporality analysis now runs before block formation, so
     // temporalDependencies (hop counters, position deps) are already populated here —

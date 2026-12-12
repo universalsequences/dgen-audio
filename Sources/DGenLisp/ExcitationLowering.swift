@@ -29,26 +29,32 @@ enum ExcitationLowering {
         let undriven: [String]
     }
 
-    static func drive(nodes: [ASTNode], pitchHz: Double, gateFrames: Int) -> Rewrite {
+    static func drive(
+        nodes: [ASTNode], pitchHz: Double, gateFrames: Int, sampleRate: Double = 44100.0
+    ) -> Rewrite {
         var undriven: [String] = []
-        let rewritten = nodes.map { rewrite($0, pitchHz: pitchHz, gateFrames: gateFrames, undriven: &undriven) }
+        let rewritten = nodes.map {
+            rewrite($0, pitchHz: pitchHz, gateFrames: gateFrames, sampleRate: sampleRate, undriven: &undriven)
+        }
         return Rewrite(nodes: rewritten, undriven: undriven)
     }
 
     private static func rewrite(
-        _ node: ASTNode, pitchHz: Double, gateFrames: Int, undriven: inout [String]
+        _ node: ASTNode, pitchHz: Double, gateFrames: Int, sampleRate: Double, undriven: inout [String]
     ) -> ASTNode {
         guard case .list(let elements) = node else { return node }
         if case .atom("in") = elements.first ?? .atom("") {
             return replacementForInput(
-                elements, pitchHz: pitchHz, gateFrames: gateFrames, undriven: &undriven)
+                elements, pitchHz: pitchHz, gateFrames: gateFrames, sampleRate: sampleRate, undriven: &undriven)
         }
         return .list(
-            elements.map { rewrite($0, pitchHz: pitchHz, gateFrames: gateFrames, undriven: &undriven) })
+            elements.map {
+                rewrite($0, pitchHz: pitchHz, gateFrames: gateFrames, sampleRate: sampleRate, undriven: &undriven)
+            })
     }
 
     private static func replacementForInput(
-        _ elements: [ASTNode], pitchHz: Double, gateFrames: Int, undriven: inout [String]
+        _ elements: [ASTNode], pitchHz: Double, gateFrames: Int, sampleRate: Double, undriven: inout [String]
     ) -> ASTNode {
         var name: String?
         var channel: String = "?"
@@ -75,8 +81,8 @@ enum ExcitationLowering {
         if isModulator {
             return .list(elements)
         }
-        switch name {
-        case "trigger":
+        switch name?.lowercased() {
+        case "trigger", "trig", "note_on", "noteon":
             return .list([.atom("click")])
         case "gate":
             // 1 while the sample counter is below gate_frames, else 0.
@@ -85,10 +91,12 @@ enum ExcitationLowering {
                 .list([.atom("accum"), .atom("1.0"), .atom("0.0"), .atom("0.0"), .atom("1000000000.0")]),
                 .atom("\(Float(gateFrames))"),
             ])
-        case "pitch":
+        case "pitch", "freq", "frequency":
             return .atom("\(pitchHz)")
-        case "velocity":
+        case "velocity", "vel":
             return .atom("1.0")
+        case "clock_inc":
+            return .atom("\(0.5 / max(1.0, sampleRate))")
         default:
             undriven.append("in#\(name ?? channel)")
             return .list(elements)

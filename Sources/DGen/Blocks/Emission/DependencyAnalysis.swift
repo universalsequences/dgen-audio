@@ -188,6 +188,45 @@ func findInBlockViewReadCells(block: Block, g: Graph) -> Set<CellID> {
   return producedPlain.intersection(viewed)
 }
 
+/// Cells produced in `block` and consumed by an intra-block op that always reads
+/// its tensor operand from memory (reductions, gathers, convolutions, etc.) rather
+/// than from the scalar per-element register cache (`tload`). Those cells must be
+/// flushed to memory by `tstore` even in single-shape blocks where cross-region
+/// analysis does not run.
+func findInBlockMemoryReadCells(block: Block, g: Graph) -> Set<CellID> {
+  var produced = Set<CellID>()
+  for nodeId in block.nodes {
+    guard let node = g.nodes[nodeId], case .tensor = node.shape,
+      let tensorId = g.nodeToTensor[nodeId], let tensor = g.tensors[tensorId]
+    else { continue }
+    produced.insert(tensor.cellId)
+  }
+  if produced.isEmpty { return [] }
+
+  var needed = Set<CellID>()
+  for nodeId in block.nodes {
+    guard let node = g.nodes[nodeId] else { continue }
+    let readsInputFromMemory: Bool
+    switch node.op {
+    case .sum, .sumAxis, .maxAxis, .meanAxis, .cumsum, .gather,
+      .conv1d, .conv2d, .sumMulAxis0, .gemmSmall, .peek:
+      readsInputFromMemory = true
+    default:
+      readsInputFromMemory = false
+    }
+    guard readsInputFromMemory else { continue }
+    for inputId in node.inputs {
+      guard let tensorId = g.nodeToTensor[inputId], let tensor = g.tensors[tensorId] else {
+        continue
+      }
+      if produced.contains(tensor.cellId) {
+        needed.insert(tensor.cellId)
+      }
+    }
+  }
+  return needed
+}
+
 /// Compute which tensor cells in this block need to be written to memory because
 /// they're used by later blocks. Cells only used within this block stay in registers.
 ///

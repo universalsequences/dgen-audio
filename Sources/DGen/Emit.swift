@@ -267,7 +267,7 @@ extension LazyOp {
       let outVar0 = ctx.useVariable(src: nodeId)
       var extraVars: [Lazy] = []
       var extraVarIds: [VarID] = []
-      for _ in 1..<spec.distinctPorts {
+      for _ in 1..<spec.outputCount {
         let v = ctx.useVariable(src: nil)
         extraVars.append(v)
         if case .variable(let vid, _) = v { extraVarIds.append(vid) }

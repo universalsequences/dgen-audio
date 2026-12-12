@@ -749,7 +749,7 @@ extension Tensor {
 }
 
 extension Tensor {
-  /// Matrix multiply: A[M,K] @ B[K,N] -> C[M,N]
+  /// Matrix multiply: A[B..., M, K] @ B[B..., K, N] -> C[B..., M, N]
   ///
   /// ```swift
   /// let a = Tensor([[1, 2], [3, 4]])           // [2, 2]
@@ -757,14 +757,13 @@ extension Tensor {
   /// let c = a.matmul(b)                        // [2, 2]
   /// ```
   public func matmul(_ other: Tensor) -> Tensor {
-    guard shape.count == 2, other.shape.count == 2 else {
-      fatalError("matmul requires 2D tensors")
+    guard shape.count >= 2, other.shape.count == shape.count else {
+      fatalError("matmul requires matching >=2D tensors, got \(shape) and \(other.shape)")
     }
-    let M = shape[0]
-    let N = other.shape[1]
+    let outShape = Array(shape.dropLast(2)) + [shape[shape.count - 2], other.shape[other.shape.count - 1]]
     let nodeId = try! graph.graph.matmul(self.nodeId, other.nodeId)
     return Tensor(
-      nodeId: nodeId, graph: graph, shape: [M, N], requiresGrad: requiresGrad || other.requiresGrad)
+      nodeId: nodeId, graph: graph, shape: outShape, requiresGrad: requiresGrad || other.requiresGrad)
   }
 }
 
@@ -1498,5 +1497,29 @@ extension SignalTensor {
     let nodeId = try! graph.graph.mean(self.nodeId, axis: normalizedAxis)
     return SignalTensor(
       nodeId: nodeId, graph: graph, shape: outputShape, requiresGrad: requiresGrad)
+  }
+
+  /// Softmax along a specific axis: softmax(x)_i = exp(x_i - max(x)) / sum(exp(x - max(x)))
+  public func softmax(axis: Int) -> SignalTensor {
+    let ndim = shape.count
+    let normalizedAxis = axis < 0 ? ndim + axis : axis
+    guard normalizedAxis >= 0 && normalizedAxis < ndim else {
+      fatalError("softmax(axis:) axis \(axis) out of range for \(ndim)D SignalTensor")
+    }
+
+    let m = self.max(axis: normalizedAxis)
+    var broadcastShape = m.shape
+    broadcastShape.insert(1, at: normalizedAxis)
+    let mBroadcast = m.reshape(broadcastShape).expand(shape)
+
+    let shifted = self - mBroadcast
+    let e = DGenLazy.exp(shifted)
+
+    let s = e.sum(axis: normalizedAxis)
+    var sBroadcastShape = s.shape
+    sBroadcastShape.insert(1, at: normalizedAxis)
+    let sBroadcast = s.reshape(sBroadcastShape).expand(shape)
+
+    return e / sBroadcast
   }
 }

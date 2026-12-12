@@ -150,11 +150,12 @@ struct OutputInfo {
   var probe: Bool = false
 }
 
-/// One evaluation of a `(probe <signal> …)` form: a host-visible view of a
-/// scalar signal, lowered to a hidden output channel placed after every
-/// user-declared output.
+/// One evaluation of a `(probe <signal-or-tensor> …)` form: a host-visible view
+/// of a scalar signal (lowered to a hidden output channel placed after every
+/// user-declared output) or a tensor signal (written into a persistent memory
+/// cell read by the host after each block).
 struct ProbeInfo {
-  let signal: Signal
+  let signal: Signal?
   /// `@id`, or `probe-<ordinal>` in evaluation order when omitted.
   let id: String
   /// 0, 1, 2… among probes sharing this `id`, in evaluation order.
@@ -162,8 +163,13 @@ struct ProbeInfo {
   /// `@view` hint passed through to the manifest uninterpreted.
   let view: String
   let name: String?
-  /// 0-indexed output channel; assigned once the whole source is evaluated.
-  var channel: Int = -1
+  /// 0-indexed output channel for scalar probes; assigned once the whole source
+  /// is evaluated. Nil for tensor probes.
+  var channel: Int? = nil
+  /// Logical memory cell ID for tensor probes; nil for scalar probes.
+  let cellId: Int?
+  /// Tensor shape for tensor probes; nil for scalar probes.
+  let shape: [Int]?
 }
 
 struct TensorOutputInfo {
@@ -213,6 +219,9 @@ class LispEvaluator {
   var probes: [ProbeInfo] = []
   /// `--no-probes`: `probe` is a plain identity with no channel or manifest entry.
   var probesEnabled: Bool = true
+  /// When true (offline batch forward/autograd evaluation), skip host-facing
+  /// `@amp` and `@modulator` outputs just as dataset training does.
+  var skipHostOnlyOutputs: Bool = false
   var inputs: [InputInfo] = []
   /// Modulator slots claimed by `(ext N)`: the host feeds slot N from its ext
   /// input N instead of a configurable modulation source.
@@ -348,12 +357,18 @@ class LispEvaluator {
       outputs.map(\.channel).max() ?? -1,
       tensorOutputs.map(\.channel).max() ?? -1
     )
+    var nextChannel = highestUserChannel + 1
     for index in probes.indices {
-      let channel = highestUserChannel + 1 + index
+      guard let signal = probes[index].signal else {
+        probes[index].channel = nil
+        continue
+      }
+      let channel = nextChannel
+      nextChannel += 1
       probes[index].channel = channel
       outputs.append(
         OutputInfo(
-          channel: channel, signal: probes[index].signal,
+          channel: channel, signal: signal,
           name: probes[index].name ?? probes[index].id, modulatorSlot: nil, amp: false,
           probe: true))
     }
@@ -603,6 +618,10 @@ class LispEvaluator {
     }
     let attrs = try parseTrailingAttributes(elements, startIndex: 2, form: "make-history")
     if attrValue(attrs, "@shape") != nil {
+      if let lanes = batchLaneCount {
+        throw LispError.typeError(
+          "make-history '\(name)': batched lane mode (lanes=\(lanes)) does not yet lift tensor-shaped histories (@shape \(attrValue(attrs, "@shape") ?? ""))")
+      }
       try makeTensorHistoryBinding(name: name, attrs: attrs, form: "make-history")
       if macroDepth == 0, let history = tensorHistoryBindings[name] {
         bindingShapes[name] = BindingShape(kind: .tensorHistory, shape: history.shape)
@@ -657,6 +676,10 @@ class LispEvaluator {
   private func evaluateMakeTensorHistory(_ elements: [ASTNode]) throws -> EvalResult {
     guard elements.count >= 2, case .atom(let name) = elements[1] else {
       throw LispError.parseError("make-tensor-history requires a name")
+    }
+    if let lanes = batchLaneCount {
+      throw LispError.typeError(
+        "make-tensor-history '\(name)': batched lane mode (lanes=\(lanes)) does not yet lift tensor-shaped histories")
     }
     let attrs = try parseTrailingAttributes(elements, startIndex: 2, form: "make-tensor-history")
     try makeTensorHistoryBinding(name: name, attrs: attrs, form: "make-tensor-history")
@@ -893,7 +916,7 @@ class LispEvaluator {
 
     // Unary math
     case "sin", "cos", "tan", "atan", "tanh", "exp", "log", "log10", "sqrt", "abs", "sign",
-      "floor", "ceil", "round", "relu", "sigmoid":
+      "floor", "ceil", "round", "relu", "sigmoid", "silu":
       return try evalUnaryMath(regularArgs, fn: op)
 
     // Binary math
@@ -1100,6 +1123,16 @@ class LispEvaluator {
     case "softmax":
       return try evalSoftmax(regularArgs, attributes: attributePairs)
 
+    // Transformer & KV-cache ops (TransformerForms.swift)
+    case "rms-norm", "rmsnorm":
+      return try evalRMSNorm(regularArgs, attributes: attributePairs)
+    case "rope":
+      return try evalRoPE(regularArgs, attributes: attributePairs)
+    case "kv-cache-update":
+      return try evalKVCacheUpdate(regularArgs, attributes: attributePairs)
+    case "sdpa":
+      return try evalSDPA(args)
+
     // FFT
     case "fft":
       return try evalFFT(regularArgs, attributes: attributePairs)
@@ -1183,7 +1216,28 @@ class LispEvaluator {
     guard args.count == 2 else {
       throw LispError.invalidArgument("\(name) requires condition and scalar/tuple body")
     }
-    let condition = try asSignal(evaluateAST(args[0]), op: name)
+    let condValue = try promoteToValue(evaluateAST(args[0]))
+    if batchLaneCount != nil || tensorShape(of: condValue) != nil {
+      // In batched lane mode, lanes can diverge on the gate condition, so a
+      // whole-block skip is invalid; predicate each output lane via gswitch.
+      let body = try evaluateAST(args[1])
+      func maskLane(_ value: EvalResult) throws -> EvalResult {
+        if case .tuple(let values) = value { return .tuple(try values.map(maskLane)) }
+        let shape = broadcastShapeOf([condValue, value])
+        guard !shape.isEmpty else {
+          return .signal(DGenLazy.gswitch(
+            try asSignal(condValue, op: name),
+            try asSignal(value, op: name),
+            Signal.constant(0)))
+        }
+        return .signalTensor(DGenLazy.gswitch(
+          try asSignalTensor(condValue, shape: shape, op: name),
+          try asSignalTensor(value, shape: shape, op: name),
+          SignalTensor.lift(Signal.constant(0), shape: shape)))
+      }
+      return try maskLane(body)
+    }
+    let condition = try asSignal(condValue, op: name)
     let lazy = LazyGraphContext.current
     let watermark = lazy.nodeWatermark
     let body = try evaluateAST(args[1])
@@ -1538,6 +1592,7 @@ class LispEvaluator {
       case "round": return .float(Foundation.round(f))
       case "relu": return .float(Swift.max(f, 0))
       case "sigmoid": return .float(1.0 / (1.0 + Foundation.exp(-f)))
+      case "silu": return .float(f / (1.0 + Foundation.exp(-f)))
       default: throw LispError.unknownOperator(fn)
       }
 
@@ -1559,6 +1614,7 @@ class LispEvaluator {
       case "round": return .signal(DGenLazy.round(s))
       case "relu": return .signal(DGenLazy.relu(s))
       case "sigmoid": return .signal(DGenLazy.sigmoid(s))
+      case "silu": return .signal(DGenLazy.silu(s))
       default: throw LispError.unknownOperator(fn)
       }
 
@@ -1580,6 +1636,7 @@ class LispEvaluator {
       case "round": return .tensor(DGenLazy.round(t))
       case "relu": return .tensor(DGenLazy.relu(t))
       case "sigmoid": return .tensor(DGenLazy.sigmoid(t))
+      case "silu": return .tensor(DGenLazy.silu(t))
       default: throw LispError.unknownOperator(fn)
       }
 
@@ -1601,6 +1658,7 @@ class LispEvaluator {
       case "round": return .signalTensor(DGenLazy.round(st))
       case "tan": return .signalTensor(DGenLazy.tan(st))
       case "sigmoid": return .signalTensor(DGenLazy.sigmoid(st))
+      case "silu": return .signalTensor(DGenLazy.silu(st))
       default: throw LispError.typeError("\(fn) not available for SignalTensor")
       }
 
@@ -1723,8 +1781,21 @@ class LispEvaluator {
       throw LispError.invalidArgument("latch requires 2 arguments (value, trigger)")
     }
     let value = try promoteToValue(evaluateAST(args[0]))
-    let trigger = try requireSignal(evaluateAST(args[1]))
+    let triggerVal = try promoteToValue(evaluateAST(args[1]))
+    if tensorShape(of: triggerVal) != nil {
+      let shape = broadcastShapeOf([value, triggerVal])
+      let trigST = try asSignalTensor(triggerVal, shape: shape, op: "latch")
+      let valST = try asSignalTensor(value, shape: shape, op: "latch")
+      let zeroST = SignalTensor.lift(Signal.constant(0), shape: shape)
+      let hist = TensorHistory(shape: shape)
+      let held = DGenLazy.gswitch(trigST > zeroST, valST, hist.read())
+      _ = hist.write(held)
+      return .signalTensor(held)
+    }
+    let trigger = try requireSignal(triggerVal)
     switch value {
+    case .float(let f):
+      return .signal(Signal.latch(Signal.constant(f), when: trigger))
     case .signal(let signal):
       return .signal(Signal.latch(signal, when: trigger))
     case .signalTensor(let tensor):
@@ -2303,39 +2374,72 @@ class LispEvaluator {
     return .none
   }
 
-  /// `(probe <signal> [@id <string>] [@view <string>] [@name <string>])`:
-  /// returns `<signal>` unchanged and records a probe (see `ProbeInfo`).
+  /// `(probe <signal-or-tensor> [@id <string>] [@view <string>] [@name <string>] [@hop <int>])`:
+  /// returns the argument unchanged and records a probe (see `ProbeInfo`).
+  /// Scalar signals lower to a hidden output channel; tensors write into a
+  /// persistent memory cell so the host can snapshot the vector per block with
+  /// zero extra audio channels.
   private func evalProbe(_ args: [ASTNode], attributes: [(name: String, value: String)]) throws
     -> EvalResult
   {
     guard args.count == 1 else {
-      throw LispError.invalidArgument("probe requires exactly 1 argument (signal)")
+      throw LispError.invalidArgument("probe requires exactly 1 argument (signal or tensor)")
     }
     let value = try evaluateAST(args[0])
-    let signal: Signal
-    switch value {
-    case .signalTensor, .tensor:
-      throw LispError.invalidArgument("probe requires a scalar signal")
-    default:
-      if batchLaneCount != nil {
-        throw LispError.invalidArgument("probe is not supported on batched signals")
-      }
-      signal = try requireSignal(value)
-    }
     guard probesEnabled else { return value }
+    if batchLaneCount != nil {
+      throw LispError.invalidArgument("probe is not supported on batched signals")
+    }
 
     let id = attrValue(attributes, "@id").map(unquote) ?? "probe-\(probes.count)"
     if id.isEmpty {
       throw LispError.invalidArgument("probe @id cannot be empty")
     }
     let occurrence = probes.filter { $0.id == id }.count
-    probes.append(
-      ProbeInfo(
-        signal: signal,
-        id: id,
-        occurrence: occurrence,
-        view: attrValue(attributes, "@view").map(unquote) ?? "number",
-        name: attrValue(attributes, "@name").map(unquote)))
+    let name = attrValue(attributes, "@name").map(unquote)
+    let explicitHop = attrValue(attributes, "@hop").flatMap { Int($0) }
+
+    switch value {
+    case .signalTensor(let st):
+      let hop = explicitHop ?? st.hopRate
+      let history = TensorHistory(shape: st.shape, hop: hop)
+      history.write(st)
+      probes.append(
+        ProbeInfo(
+          signal: nil,
+          id: id,
+          occurrence: occurrence,
+          view: attrValue(attributes, "@view").map(unquote) ?? "bars",
+          name: name,
+          channel: nil,
+          cellId: history.cellId,
+          shape: st.shape))
+    case .tensor(let t):
+      let history = TensorHistory(shape: t.shape, hop: explicitHop)
+      history.write(t)
+      probes.append(
+        ProbeInfo(
+          signal: nil,
+          id: id,
+          occurrence: occurrence,
+          view: attrValue(attributes, "@view").map(unquote) ?? "bars",
+          name: name,
+          channel: nil,
+          cellId: history.cellId,
+          shape: t.shape))
+    default:
+      let signal = try requireSignal(value)
+      probes.append(
+        ProbeInfo(
+          signal: signal,
+          id: id,
+          occurrence: occurrence,
+          view: attrValue(attributes, "@view").map(unquote) ?? "number",
+          name: name,
+          channel: nil,
+          cellId: nil,
+          shape: nil))
+    }
     return value
   }
 
@@ -2457,13 +2561,18 @@ class LispEvaluator {
     }
     let aShape = try shape(lhs)
     let bShape = try shape(rhs)
-    guard aShape.count == 2, bShape.count == 2 else {
+    guard aShape.count >= 2, bShape.count >= 2, aShape.count == bShape.count else {
       throw LispError.typeError(
-        "matmul requires 2D operands, got \(aShape.count)D and \(bShape.count)D")
+        "matmul requires matching >=2D operands, got \(aShape.count)D and \(bShape.count)D")
     }
-    guard aShape[1] == bShape[0] else {
+    let rank = aShape.count
+    guard Array(aShape.dropLast(2)) == Array(bShape.dropLast(2)) else {
       throw LispError.typeError(
-        "matmul dimension mismatch: [\(aShape[0]),\(aShape[1])] @ [\(bShape[0]),\(bShape[1])]")
+        "matmul batch dimension mismatch: \(aShape) @ \(bShape)")
+    }
+    guard aShape[rank - 1] == bShape[rank - 2] else {
+      throw LispError.typeError(
+        "matmul dimension mismatch: \(aShape) @ \(bShape)")
     }
 
     // A frame-varying operand keeps the whole product frame-varying. Graph-level
@@ -3140,9 +3249,20 @@ class LispEvaluator {
     if let shape = tensorShape(of: val) {
       try checkAxis("max-axis", axis: axis, shape: shape, allowsRank1: false)
     }
+    let keep = parseBoolAttr(attributes, "@keepdims")
+    func kept(_ shape: [Int]) -> [Int] {
+      var s = shape
+      let a = axis < 0 ? axis + s.count + 1 : axis
+      s.insert(1, at: min(max(a, 0), s.count))
+      return s
+    }
     switch val {
-    case .tensor(let t): return .tensor(t.max(axis: axis))
-    case .signalTensor(let st): return .signalTensor(st.max(axis: axis))
+    case .tensor(let t):
+      let r = t.max(axis: axis)
+      return .tensor(keep ? r.reshape(kept(r.shape)) : r)
+    case .signalTensor(let st):
+      let r = st.max(axis: axis)
+      return .signalTensor(keep ? r.reshape(kept(r.shape)) : r)
     default: throw LispError.typeError("max-axis: argument must be tensor or signalTensor")
     }
   }
@@ -3205,9 +3325,20 @@ class LispEvaluator {
     if let shape = tensorShape(of: val) {
       try checkAxis("mean-axis", axis: axis, shape: shape, allowsRank1: false)
     }
+    let keep = parseBoolAttr(attributes, "@keepdims")
+    func kept(_ shape: [Int]) -> [Int] {
+      var s = shape
+      let a = axis < 0 ? axis + s.count + 1 : axis
+      s.insert(1, at: min(max(a, 0), s.count))
+      return s
+    }
     switch val {
-    case .tensor(let t): return .tensor(t.mean(axis: axis))
-    case .signalTensor(let st): return .signalTensor(st.mean(axis: axis))
+    case .tensor(let t):
+      let r = t.mean(axis: axis)
+      return .tensor(keep ? r.reshape(kept(r.shape)) : r)
+    case .signalTensor(let st):
+      let r = st.mean(axis: axis)
+      return .signalTensor(keep ? r.reshape(kept(r.shape)) : r)
     default: throw LispError.typeError("mean-axis: argument must be tensor or signalTensor")
     }
   }
@@ -3218,11 +3349,19 @@ class LispEvaluator {
     guard args.count == 1 else {
       throw LispError.invalidArgument("softmax requires 1 argument")
     }
-    let t = try requireTensor(evaluateAST(args[0]))
+    let val = try evaluateAST(args[0])
     let axis = Int(attrValue(attributes, "@axis") ?? "-1") ?? -1
-    // softmax reduces with max(axis:), which cannot yet reduce rank-1 to scalar.
-    try checkAxis("softmax", axis: axis, shape: t.shape, allowsRank1: false)
-    return .tensor(t.softmax(axis: axis))
+    if let shape = tensorShape(of: val) {
+      try checkAxis("softmax", axis: axis, shape: shape, allowsRank1: false)
+    }
+    switch val {
+    case .tensor(let t):
+      return .tensor(t.softmax(axis: axis))
+    case .signalTensor(let st):
+      return .signalTensor(st.softmax(axis: axis))
+    default:
+      throw LispError.typeError("softmax: argument must be tensor or signalTensor")
+    }
   }
 
   // MARK: - FFT
@@ -3739,7 +3878,7 @@ class LispEvaluator {
   }
 
   /// Coerce any EvalResult to a Signal
-  private func coerceToSignal(_ result: EvalResult) throws -> EvalResult {
+  func coerceToSignal(_ result: EvalResult) throws -> EvalResult {
     switch result {
     case .signal: return result
     case .float(let f): return .signal(Signal.constant(f))

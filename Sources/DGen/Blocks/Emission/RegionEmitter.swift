@@ -326,6 +326,7 @@ public func emitScalarBlockWithShapeTransitions(
   outbound.formUnion(detectInlineableMulReduceNodes(block: block, g: g, ctx: ctx))
   detectInlineableExpandAxisReduceNodes(block: block, g: g, ctx: ctx)
   outbound.formUnion(findInBlockViewReadCells(block: block, g: g))
+  outbound.formUnion(findInBlockMemoryReadCells(block: block, g: g))
   outbound.formUnion(ctx.fusedSumOperandCells)
   ctx.outboundTensorCells = outbound
   ctx.clearTensorRegisters()

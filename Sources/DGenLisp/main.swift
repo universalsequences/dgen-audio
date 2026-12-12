@@ -64,6 +64,13 @@ if CommandLine.arguments.count > 1 && ["kick-rows", "drum-rows"].contains(Comman
 if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "train-render" {
     TrainRenderCommand.run(arguments: Array(CommandLine.arguments.dropFirst(2)))
 }
+// Synth Explorer persistent Metal GPU batch forward renderer & batched autograd refiner.
+if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "explorer-gpu-render" {
+    ExplorerGpuCommand.runRender(arguments: Array(CommandLine.arguments.dropFirst(2)))
+}
+if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "explorer-gpu-refine" {
+    ExplorerGpuCommand.runRefine(arguments: Array(CommandLine.arguments.dropFirst(2)))
+}
 
 // MARK: - Argument parsing
 

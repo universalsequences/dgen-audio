@@ -144,17 +144,19 @@ final class ProbeTests: DGenTestCase {
     XCTAssertEqual(evaluator.probes.map(\.channel), [1, 2, 3])
   }
 
-  func testProbeRejectsTensorSignals() throws {
-    XCTAssertThrowsError(
-      try evaluate(
-        """
-        (def t (ones [4]))
-        (probe t)
-        (out (phasor 1) 1)
-        """)
-    ) { error in
-      XCTAssertTrue("\(error)".contains("probe requires a scalar signal"), "\(error)")
-    }
+  func testTensorProbeRecordsCellAndShapeWithoutChannel() throws {
+    let evaluator = try evaluate(
+      """
+      (def t (ones [4]))
+      (probe t @id "vec")
+      (out (phasor 1) 1)
+      """)
+    XCTAssertEqual(evaluator.probes.count, 1)
+    let probe = try XCTUnwrap(evaluator.probes.first)
+    XCTAssertEqual(probe.id, "vec")
+    XCTAssertNil(probe.channel)
+    XCTAssertNotNil(probe.cellId)
+    XCTAssertEqual(probe.shape, [4])
   }
 
   func testNoProbesLowersToIdentity() throws {

@@ -1729,9 +1729,11 @@ public class MetalRenderer: Renderer, UOpEmitter {
       let uid = extractVarId(uop.value)
       let inStrs = ins.map { g($0) }
       var code = emitCircuitNewtonCode(spec: spec, ins: inStrs, uid: uid, isMetal: true)
-      code += "\n" + emitAssign(uop, "_cn\(uid)_u0", ctx)
+      code += "\n" + emitAssign(uop, "_cn\(uid)_o0", ctx)
       for (idx, vid) in extraVarIds.enumerated() {
-        code += "\nfloat t\(vid) = _cn\(uid)_u\(idx + 1);"
+        let extraUOp = UOp(
+          op: .identity(.empty), value: .variable(vid, nil), vectorWidth: uop.vectorWidth)
+        code += "\n" + emitAssign(extraUOp, "_cn\(uid)_o\(idx + 1)", ctx)
       }
       return code
 

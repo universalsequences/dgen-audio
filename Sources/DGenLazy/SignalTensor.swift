@@ -132,6 +132,11 @@ extension SignalTensor {
     public var ndim: Int {
         shape.count
     }
+
+    /// Hop rate (in frames) if this signal tensor is hop-gated, else nil.
+    public var hopRate: Int? {
+        graph.graph.nodeHopRate[nodeId]?.0
+    }
 }
 
 // MARK: - Reduction to Signal

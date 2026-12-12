@@ -7,6 +7,7 @@ private struct TensorCellLivenessAnalysis {
   let cellToNode: [CellID: NodeID]
   let outboundCells: Set<CellID>
   let intraBlockFrameAwareCells: Set<CellID>
+  let intraBlockMemoryReadCells: Set<CellID>
 }
 
 private struct TensorAllocationDecision {
@@ -112,6 +113,7 @@ extension TensorMemoryMaterializationPass {
         feedbackClusterNodes: feedbackClusterNodes,
         outboundCells: liveness.outboundCells,
         intraBlockFrameAwareCells: liveness.intraBlockFrameAwareCells,
+        intraBlockMemoryReadCells: liveness.intraBlockMemoryReadCells,
         frameLocalCells: frameLocalCells
       )
 
@@ -266,6 +268,7 @@ extension TensorMemoryMaterializationPass {
 
     var outboundCells: Set<CellID> = []
     var intraBlockFrameAwareCells: Set<CellID> = []
+    var intraBlockMemoryReadCells: Set<CellID> = []
 
     for (blockIdx, block) in blocks.enumerated() {
       let producedCells = producedTensorCells(in: block, graph: graph)
@@ -278,6 +281,7 @@ extension TensorMemoryMaterializationPass {
         blocks: blocks,
         graph: graph
       )
+      intraBlockMemoryReadCells.formUnion(findInBlockMemoryReadCells(block: block, g: graph))
 
       let isHopBased: Bool
       if case .hopBased = block.temporality {
@@ -302,7 +306,8 @@ extension TensorMemoryMaterializationPass {
     return TensorCellLivenessAnalysis(
       cellToNode: cellToNode,
       outboundCells: outboundCells,
-      intraBlockFrameAwareCells: intraBlockFrameAwareCells
+      intraBlockFrameAwareCells: intraBlockFrameAwareCells,
+      intraBlockMemoryReadCells: intraBlockMemoryReadCells
     )
   }
 
@@ -404,9 +409,11 @@ extension TensorMemoryMaterializationPass {
     feedbackClusterNodes: Set<NodeID>,
     outboundCells: Set<CellID>,
     intraBlockFrameAwareCells: Set<CellID>,
+    intraBlockMemoryReadCells: Set<CellID>,
     frameLocalCells: Set<CellID>
   ) -> TensorAllocationDecision {
     let isOutbound = outboundCells.contains(lazyCellId)
+    let isIntraBlockMemoryRead = intraBlockMemoryReadCells.contains(lazyCellId)
     let isFrameBasedByTemporality =
       nodeId.map { frameBasedNodes.contains($0) || hopBasedNodes[$0] != nil } ?? false
     let isChunkedGemmPartial = nodeId.flatMap { graph.nodes[$0] }.map {
@@ -426,7 +433,7 @@ extension TensorMemoryMaterializationPass {
       (isOutbound || (!isInFeedbackLoop && intraBlockFrameAwareCells.contains(lazyCellId)))
 
     let shouldMaterializeNode = nodeId.map { graph.materializeNodes.contains($0) } ?? false
-    let shouldMaterialize = shouldMaterializeNode || isOutbound
+    let shouldMaterialize = shouldMaterializeNode || isOutbound || isIntraBlockMemoryRead
 
     let needsFrameAwareForMaterialize = shouldMaterialize && isFrameBased &&
       (!isInFeedbackLoop || isOutbound)
